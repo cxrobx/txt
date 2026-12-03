@@ -87,9 +87,12 @@ fi
 
 step "Checking signing and notarization credentials"
 [[ "$(security find-identity -v -p codesigning)" == *"\"$IDENTITY\""* ]] || die "no '$IDENTITY' certificate in the keychain"
-xcrun notarytool history --keychain-profile "$APPLE_KEYCHAIN_PROFILE" >/dev/null 2>&1 \
-  || die "the notarytool keychain profile '$APPLE_KEYCHAIN_PROFILE' does not work. Not creating credentials; fix or set APPLE_KEYCHAIN_PROFILE"
-echo "identity: $IDENTITY"; echo "notary profile: $APPLE_KEYCHAIN_PROFILE (works)"
+# A locked Mac hides the profile; scripts/notary.sh then uses the secrets APPLE_NOTARY_ID + APPLE_NOTARY_PASSWORD.
+. "$ROOT/scripts/notary.sh"
+TEAM_ID="${IDENTITY##*(}"; TEAM_ID="${TEAM_ID%)}"
+notary_init "$APPLE_KEYCHAIN_PROFILE" "$TEAM_ID" \
+  || die "notarytool can't sign in with the keychain profile '$APPLE_KEYCHAIN_PROFILE' or the secrets APPLE_NOTARY_ID + APPLE_NOTARY_PASSWORD. Not creating credentials; fix or set APPLE_KEYCHAIN_PROFILE"
+echo "identity: $IDENTITY"; echo "notarizing with $NOTARY_VIA"
 
 step "Checking the Tauri CLI"
 # The repo-pinned @tauri-apps/cli, so a machine without cargo-tauri (the mini) builds the same way.
@@ -112,10 +115,10 @@ for bin in txt txt-mcp; do
 done
 
 notarize() { # path to a .zip or .dmg
-  xcrun notarytool submit "$1" --keychain-profile "$APPLE_KEYCHAIN_PROFILE" --wait --output-format json > "$OUT/notary.json" \
+  notary submit "$1" --wait --output-format json > "$OUT/notary.json" \
     || { cat "$OUT/notary.json" >&2; die "notarytool failed for $1"; }
   node -e "const r=require(process.argv[1]); if (r.status !== 'Accepted') { console.error(r); process.exit(1) }" "$ROOT/$OUT/notary.json" \
-    || die "Apple did not accept $1; see: xcrun notarytool log <id> --keychain-profile $APPLE_KEYCHAIN_PROFILE"
+    || die "Apple did not accept $1; see: xcrun notarytool log <id>"
 }
 
 step "Notarizing the app"
