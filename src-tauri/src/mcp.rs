@@ -104,11 +104,12 @@ fn search_text(store: &Store, index: &Index, p: &SearchParams) -> Result<String,
     let limit = p.limit.unwrap_or(10).clamp(1, 50);
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for hit in store.keyword_search(&p.query, limit)? {
+    let query = crate::search::Query::parse(&p.query)?;
+    for hit in query.search(store, limit)? {
         seen.insert(hit.note.id.clone());
         out.push(line(&hit.note, &hit.snippet));
     }
-    let related = if out.len() >= limit || crate::search::Query::parse(&p.query)?.structured || !index.config().enabled {
+    let related = if out.len() >= limit || query.structured || !index.config().enabled {
         vec![]
     } else {
         match index.search(&p.query, limit) {
@@ -210,4 +211,29 @@ mod tests {
         assert_eq!(appended("", "b\n"), "b\n");
         assert_eq!(id_of(" txt://note/abc "), "abc");
     }
+
+    #[test]
+    fn structured_filters_and_live_opt_out_skip_semantic_search() {
+        let root = tempfile::tempdir().unwrap();
+        let support = root.path().join("support");
+        let store = Store::new(root.path().join("notes"), support.clone());
+        let file = support.join("config.json");
+        std::fs::write(&file, r#"{"enabled":true,"url":"invalid"}"#).unwrap();
+        let index = Index::open(&support, Config::load(&support));
+        let note = store.create(Some("Weekly".into()), "meeting plan", "md").unwrap();
+        let day = chrono::DateTime::from_timestamp_millis(note.meta.modified as i64).unwrap()
+            .with_timezone(&chrono::Local).date_naive();
+        let search = |q: &str| search_text(&store, &index, &SearchParams { query:q.into(), limit:None });
+        let hit = search(r#"title:weekly type:markdown "meeting plan""#).unwrap();
+        assert!(hit.contains("Weekly") && !hit.contains("Related in meaning"));
+        for key in ["after","before"] {
+            assert!(search(&format!("{key}:{day}")).unwrap().starts_with("No notes"));
+        }
+        assert!(search("type:txt type:md").is_err());
+        std::fs::write(&file, r#"{"enabled":false,"titles":{"enabled":false}}"#).unwrap();
+        index.sync(&store,true,&|_| panic!("Titles disabled"));
+        assert!(index.search("meeting",1).unwrap().is_empty());
+        assert!(!search("meeting").unwrap().contains("Related in meaning"));
+    }
+
 }

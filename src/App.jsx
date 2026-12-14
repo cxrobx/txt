@@ -39,7 +39,7 @@ const wordSegments = new Intl.Segmenter(undefined, { granularity: 'word' });
 let nextKey = 1;
 
 function tabFromDoc(doc) {
-  return { key: nextKey++, id: doc.id, kind: doc.kind, title: doc.title, titleSource: doc.title_source, body: doc.body, savedBody: doc.body, savedTitle: doc.title, revision: doc.revision, modified: doc.modified, loadKey: 0, status: 'saved' };
+  return { key: nextKey++, id: doc.id, kind: doc.kind, title: doc.title, titleSource: doc.title_source, body: doc.body, savedBody: doc.body, savedTitle: doc.title, savedTitleSource: doc.title_source, revision: doc.revision, modified: doc.modified, loadKey: 0, status: 'saved' };
 }
 function draftTab(name) {
   return { key: nextKey++, id: null, name: name || null, kind: 'md', title: name || '', titleSource: name ? 'manual' : 'derived', body: '', savedBody: '', modified: null, loadKey: 0, status: 'saved' };
@@ -76,9 +76,11 @@ export default function App() {
   const [find, setFind] = useState(null);
   const [dialog, setDialog] = useState(null);
   const [pins, setPins] = useState([]);
+  const [historyUnavailable, setHistoryUnavailable] = useState(false);
   const [prefs, setPrefs] = useState(null);
   const delay = useRef(600);
   const ready = useRef(false);
+  const preserve = useRef(null);
   const [toast, setToast] = useState(null);
   const closing = useRef(false);
   const refreshId = useRef(0);
@@ -100,8 +102,10 @@ export default function App() {
 
   // ── Saving ────────────────────────────────────────────────────────────────
   const saver = useMemo(() => createSaver({ api, get: tabByKey, update, delay: () => delay.current }), []);
-  const checkpoint = useMemo(() => checkpointer(payload => invoke('checkpoint', { payload }),
-    error => say('Recovery unavailable. ' + error)), [say]);
+  const checkpoint = useMemo(() => checkpointer(async payload => {
+    await invoke('checkpoint', { payload, preserve: preserve.current });
+    preserve.current = null;
+  }, error => say('Recovery unavailable. ' + error)), [say]);
   const { queue, flush } = saver;
   const flushAll = useCallback(() => Promise.all(tabsRef.current.map(t => flush(t.key))), [flush]);
 
@@ -236,15 +240,18 @@ export default function App() {
     const params = new URLSearchParams(location.search);
     const refreshPins = () => invoke('pins').then(ids => setPins(ids || [])).catch(e => say(String(e)));
     const apply = value => { setPrefs(value); delay.current = value?.editor?.delay ?? 600; };
+    const offHistory = listen('history-unavailable', event => setHistoryUnavailable(event.payload));
+    invoke('history_unavailable').then(setHistoryUnavailable).catch(() => {});
     const offPins = listen('pins-changed', refreshPins);
     const offPrefs = listen('preferences-changed', event => apply(event.payload));
     invoke('preferences').then(apply).catch(e => say(String(e)));
     refreshPins();
     async function start() {
-      const payload = await invoke('recovery');
-      if (payload) {
-        const restored = await restoreWindow(payload, api.read, tabFromDoc, draftTab);
-        if (restored.tabs.length) {
+      let payload;
+      try {
+        payload = await invoke('recovery');
+        const restored = payload != null && await restoreWindow(payload, api.read, tabFromDoc, draftTab);
+        if (restored && restored.tabs.length) {
           ready.current = true;
           setTabs(restored.tabs.map(({ work, ...tab }) => tab));
           for (const tab of restored.tabs) if (tab.work) queue(tab.key, tab.work);
@@ -252,14 +259,19 @@ export default function App() {
           say('Restored tabs after an unexpected exit');
           return;
         }
+      } catch (error) {
+        // Never overwrite an unread session with the new window's first
+        // checkpoint. The backend moves the old row in the same transaction.
+        preserve.current = payload == null ? 'retry' : 'damaged';
+        say('Could not restore this window. ' + error);
       }
       ready.current = true;
       if (params.get('note')) openNote(params.get('note'), 'tab').then(() => { if (!tabsRef.current.length) newTab(); });
       else newTab(params.get('name'));
     }
-    start().catch(error => { say('Recovery unavailable. ' + error); newTab(); });
+    start();
     refreshClosed();
-    return () => { offPins.then(fn => fn()); offPrefs.then(fn => fn()); };
+    return () => { offHistory.then(fn => fn()); offPins.then(fn => fn()); offPrefs.then(fn => fn()); };
   }, []);
 
   useEffect(() => {
@@ -323,7 +335,14 @@ export default function App() {
     'reopen-closed': () => reopenClosed(),
   };
   useEffect(() => {
-    const offMenu = listen('menu', event => Promise.resolve(handlers.current[event.payload]?.()).catch(error => say(String(error))), { target: { kind: 'WebviewWindow', label: appWindow.label } });
+    const offMenu = listen('menu', event => {
+      // Native menu accelerators also fire while the webview is modal.
+      const modal = document.querySelector('dialog[open]');
+      if (modal && (modal.getAttribute('aria-busy') === 'true' || !modal.classList.contains('library-dialog')
+        || !['history', 'backlinks'].includes(event.payload))) return;
+      if (switcherOpen.current) return;
+      return Promise.resolve(handlers.current[event.payload]?.()).catch(error => say(String(error)));
+    }, { target: { kind: 'WebviewWindow', label: appWindow.label } });
     const offChanged = listen('notes-changed', async ({ payload }) => {
       if (switcherOpen.current) refreshNotes();
       if (payload.by === appWindow.label) return;
@@ -336,7 +355,7 @@ export default function App() {
           const current = tabByKey(tab.key);
           // Checked again: you may have typed while the file was being read.
           if (!clean(current) || current.revision !== tab.revision || doc.revision === current.revision) continue;
-          const version = { modified: doc.modified, revision: doc.revision, savedTitle: doc.title };
+          const version = { modified: doc.modified, revision: doc.revision, savedTitle: doc.title, savedTitleSource: doc.title_source };
           // An auto title changes only the front matter: keep the editor (and
           // its caret and undo history) when the text is what's on screen.
           // Nor does it land in a title field you're in: it waits until you leave.
@@ -354,29 +373,33 @@ export default function App() {
     const offClose = appWindow.onCloseRequested(async event => {
       if (closing.current) return event.preventDefault();
       closing.current = true;
+      let accepted = false;
       try {
         await flushAll();
         if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
         await api.flushEmbeddings().catch(() => {});
         if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
         if (ready.current) await checkpoint(null);
-        if (!canLeave(tabsRef.current.map(t => t.key))) {
-          checkpoint(snapshotWindow(tabsRef.current, activeRef.current));
-          return event.preventDefault();
-        }
+        if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
         recordClosed(tabsRef.current);
+        accepted = true;
       } catch (error) {
         event.preventDefault();
         say(String(error));
-      } finally { closing.current = false; }
+      } finally {
+        closing.current = false;
+        if (!accepted && ready.current) await checkpoint(snapshotWindow(tabsRef.current, activeRef.current));
+      }
     });
     const onKey = e => {
       if (e.isComposing || document.querySelector('dialog[open], .switcher')) return;
+      if (document.querySelector('.tab-menu, .bubble-link, .bubble-submenu')) return;
+      if (e.target.closest?.('.find-bar') && e.key === 'Enter') return;
       if (e.key === 'Escape') {
         if (document.querySelector('.tool-menu')) return setTools(false);
         if (document.querySelector('.find-bar')) return closeFind();
       }
-      if (quick && ((e.metaKey && e.key === 'Enter') || (e.key === 'Escape' && !document.querySelector('.bubble-link')))) {
+      if (quick && ((e.metaKey && e.key === 'Enter' && !document.querySelector('.tool-menu')) || e.key === 'Escape')) {
         e.preventDefault();
         e.stopPropagation();
         return appWindow.close();
@@ -445,7 +468,8 @@ export default function App() {
         {tab.status === 'recovered' && <div className="banner" role="alert">
           <span>Recovered unsaved edits. Review them before saving.</span>
           <button onClick={() => recover(tab.key, 'retry')}>Save edits</button>
-          {tab.id && <button onClick={() => recover(tab.key, 'reload')}>Load from disk</button>}
+          {tab.id ? <button onClick={() => recover(tab.key, 'reload')}>Load from disk</button>
+            : <button onClick={() => setDialog({ mode: 'discard', tab })}>Discard draft…</button>}
         </div>}
         {(tab.status === 'conflict' || tab.status === 'error') && <div className="banner" role="alert">
           <span>{tab.status === 'conflict' ? 'This note changed elsewhere. Your edits are still here.' : tab.error}</span>
@@ -459,7 +483,7 @@ export default function App() {
           aria-label="Title" spellCheck={false} onChange={e => onTitle(tab.key, e.target.value)} onBlur={() => onTitleBlur(tab.key)}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); editors.current[tab.key]?.focus('start'); } }} />
         {tab.kind === 'txt'
-          ? <PlainText key={`${tab.key}:${tab.loadKey}`} ref={el => { editors.current[tab.key] = el; }} body={tab.body} onChange={body => onBody(tab.key, body)} />
+          ? <PlainText font={style?.font} size={style?.size} visible={tab.key === activeKey} key={`${tab.key}:${tab.loadKey}`} ref={el => { editors.current[tab.key] = el; }} body={tab.body} onChange={body => onBody(tab.key, body)} />
           : <RichText key={`${tab.key}:${tab.loadKey}`} ref={el => { editors.current[tab.key] = el; }} body={tab.body} visible={tab.key === activeKey}
               placeholder="Write something…" onChange={body => onBody(tab.key, body)} onOpenLink={openLink} copy={text => api.copy(text)} />}
       </article>)}
@@ -467,6 +491,7 @@ export default function App() {
 
     <footer className="status-bar">
       {active && <>
+        {historyUnavailable && <span role="alert" title="Notes still save to disk. Some versions may be missing.">History unavailable</span>}
         {quick && <button className="capture-done" onClick={() => appWindow.close()}>Done ⌘↵</button>}
         <span role="status">{{ recovered: 'Recovered', saved: active.id ? 'Saved' : 'New note', dirty: 'Edited', conflict: 'Not saved', error: 'Not saved' }[active.status]}</span>
         {wordCount?.key === active.key && wordCount.count > 0 && <span>{wordCount.count.toLocaleString()} {wordCount.count === 1 ? 'word' : 'words'}</span>}
@@ -474,7 +499,15 @@ export default function App() {
       </>}
     </footer>
 
-    {dialog && <LibraryDialog {...dialog} onClose={() => setDialog(null)} onOpen={id => { setDialog(null); openNote(id, 'tab'); }}
+    {dialog?.mode === 'discard' ? <DiscardDraft onClose={() => setDialog(null)} onDiscard={() => {
+      setDialog(null);
+      const key = dialog.tab.key;
+      if (!saver.discardDraft(key)) return;
+      const rest = tabsRef.current.filter(t => t.key !== key);
+      setTabs(rest);
+      if (rest.length) activate(rest[0].key);
+      else newTab();
+    }}/> : dialog && <LibraryDialog key={[dialog.mode, dialog.tab.key, dialog.tab.revision].join(':')} {...dialog} onClose={() => setDialog(null)} onOpen={id => { setDialog(null); openNote(id, 'tab'); }}
       onRestore={doc => {
         const tab = tabByKey(dialog.tab.key);
         if (tab?.revision === dialog.tab.revision && saver.clean(tab.key)) {
@@ -483,21 +516,32 @@ export default function App() {
         setDialog(null);
         say('Version restored');
       }}/>}
-    {switcher && <Switcher pins={pins} meaningEnabled={prefs?.meaning !== false} notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.(null)); }}
+    {switcher && <Switcher pins={pins} meaningEnabled={prefs?.meaning === true} notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.(null)); }}
       onPick={(id, mode) => { setSwitcher(false); openNote(id, mode); }}
       onCreate={name => { setSwitcher(false); newTab(name); }} />}
     {toast && <div className="toast" role="status">{toast}</div>}
   </div>;
 }
 
+function DiscardDraft({ onClose, onDiscard }) {
+  const ref = useRef(null);
+  useEffect(() => { ref.current.showModal(); }, []);
+  return <dialog ref={ref} className="library" aria-labelledby="discard-title" onCancel={onClose}>
+    <header><h2 id="discard-title">Discard recovered draft?</h2></header>
+    <p>This unsaved text will be removed. You can’t undo this.</p>
+    <footer><button onClick={onClose}>Cancel</button><button className="primary" onClick={onDiscard}>Discard draft</button></footer>
+  </dialog>;
+}
+
 // `.txt` notes stay plain text: no Markdown parsing, so saving never rewrites
 // a character you didn't type.
-const PlainText = React.forwardRef(function PlainText({ body, onChange }, ref) {
+const PlainText = React.forwardRef(function PlainText({ body, onChange, font, size, visible }, ref) {
   const area = useRef(null);
   const [marks, setMarks] = useState(null);
   const mirror = useRef(null);
-  useEffect(() => { mirror.current?.querySelector('.current')?.scrollIntoView({ block: 'nearest' }); }, [marks]);
+  useEffect(() => { if (marks?.reveal) mirror.current?.querySelector('.current')?.scrollIntoView({ block: 'nearest' }); }, [marks]);
   const fit = () => { const el = area.current; if (el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; } };
+  React.useLayoutEffect(() => { if (visible) fit(); }, [font, size, visible]);
   const ending = useRef(body.match(/\r\n|\r|\n/)?.[0] || '\n');
   useEffect(() => {
     const el = area.current;
@@ -514,14 +558,15 @@ const PlainText = React.forwardRef(function PlainText({ body, onChange }, ref) {
   }, []);
   React.useImperativeHandle(ref, () => ({
     find: (query, exact) => matches(area.current.value, query, exact),
-    highlight: (ranges, active) => { if (area.current) setMarks(ranges.length ? { ranges, active, text: area.current.value } : null); },
+    highlight: (ranges, active, reveal) => { if (area.current) setMarks(ranges.length ? { ranges, active, reveal, text: area.current.value } : null); },
     replace: (ranges, replacement) => {
       const el = area.current;
       const text = replaceRanges(el.value, ranges, replacement);
       const focus = document.activeElement;
       el.focus({ preventScroll: true });
       el.select();
-      if (!document.execCommand('insertText', false, text)) {
+      document.execCommand(text ? 'insertText' : 'delete', false, text);
+      if (el.value !== text) {
         el.value = text;
         fit();
         onChange(text.replaceAll('\n', ending.current));

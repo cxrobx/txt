@@ -7,6 +7,11 @@ use crate::{
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 #[tauri::command]
+pub fn history_unavailable(store: State<'_, Store>) -> bool {
+    store.history_unavailable()
+}
+
+#[tauri::command]
 pub async fn versions(store: State<'_, Store>, id: String) -> Result<Vec<Version>, String> {
     store.library.versions(&id)
 }
@@ -62,8 +67,11 @@ pub async fn checkpoint(
     store: State<'_, Store>,
     window: WebviewWindow,
     payload: Option<String>,
+    preserve: Option<String>,
 ) -> Result<(), String> {
-    store.library.checkpoint(window.label(), payload)
+    store
+        .library
+        .checkpoint(window.label(), payload, preserve.as_deref())
 }
 #[tauri::command]
 pub async fn show_settings(app: AppHandle) -> Result<(), String> {

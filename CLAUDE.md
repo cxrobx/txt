@@ -28,8 +28,8 @@ Tauri 2 (Rust) + React + Tiptap. The editor is lifted from [Margin Notes](https:
 
 ## Local state
 
-- Keep the library separate from the rebuildable embedding cache. Capture a snapshot before overwriting a note, while holding the store lock. Never acquire the store lock while holding the SQLite connection. History includes up to 50 distinct consecutive revisions per ID and survives Trash.
-- Window labels identify checkpoints. Restore only UUID note windows or the single `w-capture` window. Settings uses `w-settings` and has no note session. The global shortcut dispatches outside the plugin callback before creating a window.
+- Keep the library separate from the rebuildable embedding cache. Capture a snapshot before overwriting a note, while holding the store lock. Never acquire the store lock while holding the SQLite connection. History includes up to 50 distinct consecutive revisions per ID and survives Trash. The watcher compares latest revisions outside the store lock and rechecks changed files in batches of 32. Report history failures without blocking file saves or live reload.
+- Window labels identify checkpoints. Restore only UUID note windows or the single `w-capture` window. Keep the original base revision and title across unresolved recovery conflicts. On a failed session read, the first checkpoint preserves the unread row for another launch. Damaged rows stay under a non-window label for repair. Settings uses `w-settings` and has no note session. The global shortcut dispatches outside the plugin callback before creating a window.
 - For isolated tests set both `TXT_NOTES_DIR` and `TXT_SUPPORT_DIR` to scratch folders and `TXT_NO_UPDATE=1`. Disable model features in the scratch config for offline tests.
 
 ## Notes on disk

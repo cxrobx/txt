@@ -74,9 +74,12 @@ fn write(dir: &Path, prefs: &Preferences) -> Result<(), String> {
         || !(480..=1200).contains(&e.width)
         || !(150..=5000).contains(&e.delay)
         || !matches!(e.shortcut.as_str(), "N" | "J" | "Space" | "off")
-        || [&prefs.model, &prefs.title_model]
-            .iter()
-            .any(|v| v.trim().is_empty() || v.len() > 200)
+        || [
+            (prefs.meaning, &prefs.model),
+            (prefs.titles, &prefs.title_model),
+        ]
+        .iter()
+        .any(|(enabled, v)| *enabled && (v.trim().is_empty() || v.len() > 200))
     {
         return Err("Check the editor settings and model names.".into());
     }
@@ -96,7 +99,16 @@ fn write(dir: &Path, prefs: &Preferences) -> Result<(), String> {
     write_atomic(&dir.join("config.json"), &doc.to_string()).map_err(|e| e.to_string())
 }
 
-static SHORTCUT_ERROR: Mutex<Option<String>> = Mutex::new(None);
+// The configuration file may change independently of the OS registration.
+#[derive(Default)]
+struct ShortcutState {
+    active: Option<String>,
+    error: Option<String>,
+}
+static SHORTCUT: Mutex<ShortcutState> = Mutex::new(ShortcutState {
+    active: None,
+    error: None,
+});
 fn shortcut(key: &str) -> String {
     format!("Control+Option+Command+{key}")
 }
@@ -110,38 +122,95 @@ fn register(app: &AppHandle, key: &str) -> Result<(), String> {
 }
 pub fn init(app: &AppHandle) {
     if let Ok(prefs) = read(&dirs().1) {
-        *SHORTCUT_ERROR.lock().unwrap() = register(app, &prefs.editor.shortcut).err();
+        let key = prefs.editor.shortcut;
+        if key != "off" {
+            let mut state = SHORTCUT.lock().unwrap();
+            match register(app, &key) {
+                Ok(()) => state.active = Some(key),
+                Err(e) => state.error = Some(e),
+            }
+        }
     }
 }
 
 #[tauri::command]
 pub async fn preferences() -> Result<Preferences, String> {
     let mut prefs = read(&dirs().1)?;
-    prefs.shortcut_error = SHORTCUT_ERROR.lock().unwrap().clone();
+    prefs.shortcut_error = SHORTCUT.lock().unwrap().error.clone();
     Ok(prefs)
+}
+
+fn apply_shortcut(
+    state: &mut ShortcutState,
+    key: &str,
+    changed: bool,
+    register: impl Fn(&str) -> Result<(), String>,
+    unregister: impl Fn(&str),
+    persist: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let desired = (key != "off").then_some(key);
+    if desired == state.active.as_deref() {
+        persist()?;
+        state.error = None;
+        return Ok(());
+    }
+    // Reserve a new key before dropping the working one. A collision at
+    // startup must not prevent unrelated preferences from being saved.
+    if let Some(key) = desired {
+        if let Err(e) = register(key) {
+            if changed {
+                return Err(e);
+            }
+            persist()?;
+            // An external config change can leave an unrelated old key
+            // active even though the newly configured key is unavailable.
+            if let Some(previous) = state.active.take() {
+                unregister(&previous);
+            }
+            state.error = Some(e);
+            return Ok(());
+        }
+    }
+    if let Err(e) = persist() {
+        if let Some(key) = desired {
+            unregister(key);
+        }
+        return Err(e);
+    }
+    if let Some(previous) = state.active.take() {
+        unregister(&previous);
+    }
+    state.active = desired.map(str::to_owned);
+    state.error = None;
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn save_preferences(app: AppHandle, mut prefs: Preferences) -> Result<(), String> {
     let dir = dirs().1;
+    let mut state = SHORTCUT.lock().unwrap();
     let old = read(&dir)?;
-    let old_key = &old.editor.shortcut;
+    prefs.model = prefs.model.trim().to_owned();
+    prefs.title_model = prefs.title_model.trim().to_owned();
+    if !prefs.meaning && prefs.model.is_empty() {
+        prefs.model = old.model.clone();
+    }
+    if !prefs.titles && prefs.title_model.is_empty() {
+        prefs.title_model = old.title_model.clone();
+    }
     let key = &prefs.editor.shortcut;
-    let changed = old_key != key || SHORTCUT_ERROR.lock().unwrap().is_some();
-    if changed {
-        register(&app, key)?;
-    }
-    if let Err(e) = write(&dir, &prefs) {
-        if changed && key != "off" {
+    apply_shortcut(
+        &mut state,
+        key,
+        *key != old.editor.shortcut,
+        |key| register(&app, key),
+        |key| {
             let _ = app.global_shortcut().unregister(shortcut(key).as_str());
-        }
-        return Err(e);
-    }
-    if changed && old_key != key && old_key != "off" {
-        let _ = app.global_shortcut().unregister(shortcut(old_key).as_str());
-    }
-    *SHORTCUT_ERROR.lock().unwrap() = None;
-    prefs.shortcut_error = None;
+        },
+        || write(&dir, &prefs),
+    )?;
+    prefs.shortcut_error = state.error.clone();
+    drop(state);
     if (prefs.meaning && (!old.meaning || old.model != prefs.model))
         || (prefs.titles && (!old.titles || old.title_model != prefs.title_model))
     {
@@ -180,5 +249,75 @@ mod tests {
         let cfg = Config::load(dir);
         assert!(!cfg.enabled && !cfg.titles.enabled);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+    }
+
+    #[test]
+    fn hidden_models_do_not_block_editor_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = read(dir.path()).unwrap();
+        p.model.clear();
+        p.title_model.clear();
+        p.meaning = false;
+        p.titles = false;
+        write(dir.path(), &p).unwrap();
+        p.meaning = true;
+        assert!(write(dir.path(), &p).is_err());
+        p.meaning = false;
+        p.titles = true;
+        assert!(write(dir.path(), &p).is_err());
+        p.titles = false;
+        p.editor.delay = 20;
+        assert!(write(dir.path(), &p).is_err());
+    }
+
+    #[test]
+    fn shortcut_conflicts_and_rollback_respect_actual_registration() {
+        use std::cell::RefCell;
+        let mut state = ShortcutState::default();
+        let busy = |_: &str| Err("busy".to_owned());
+        apply_shortcut(&mut state, "N", false, busy, |_| unreachable!(), || Ok(())).unwrap();
+        assert_eq!(state.error.as_deref(), Some("busy"));
+        assert!(
+            apply_shortcut(&mut state, "J", true, busy, |_| unreachable!(), || panic!()).is_err()
+        );
+        state.active = Some("N".into());
+        let removed = RefCell::new(Vec::new());
+        let unregister = |key: &str| removed.borrow_mut().push(key.to_owned());
+        assert!(apply_shortcut(
+            &mut state,
+            "J",
+            true,
+            |_| Ok(()),
+            unregister,
+            || Err("disk".into())
+        )
+        .is_err());
+        assert_eq!(state.active.as_deref(), Some("N"));
+        apply_shortcut(
+            &mut state,
+            "Space",
+            false,
+            |_| Ok(()),
+            unregister,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(state.active.as_deref(), Some("Space"));
+        apply_shortcut(
+            &mut state,
+            "off",
+            true,
+            |_| unreachable!(),
+            unregister,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(*removed.borrow(), ["J", "N", "Space"]);
+        assert!(state.active.is_none() && state.error.is_none());
+        state.active = Some("N".into());
+        apply_shortcut(&mut state, "J", false, busy, unregister, || Ok(())).unwrap();
+        assert!(state.active.is_none());
+        assert_eq!(state.error.as_deref(), Some("busy"));
+        assert_eq!(removed.borrow().last().unwrap(), "N");
     }
 }

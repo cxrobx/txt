@@ -56,7 +56,7 @@ export function createSaver({ api, get, update, delay = 600 }) {
         const patch = { status: next ? 'dirty' : 'saved', error: null, conflictRevision: null };
         if (meta) {
           Object.assign(patch, { id: meta.id, kind: meta.kind, name: null, revision: meta.revision,
-            modified: meta.modified, savedBody: work.body, savedTitle: meta.title });
+            modified: meta.modified, savedBody: work.body, savedTitle: meta.title, savedTitleSource: meta.title_source });
           if (next?.title == null) Object.assign(patch, { title: meta.title, titleSource: meta.title_source });
         }
         update(key, patch);
@@ -91,10 +91,18 @@ export function createSaver({ api, get, update, delay = 600 }) {
     if (get(key) !== tab || pending.get(key) !== before || running.has(key)) return;
     cancel(key);
     pending.delete(key);
-    update(key, { body: doc.body, savedBody: doc.body, savedTitle: doc.title, title: doc.title,
+    update(key, { body: doc.body, savedBody: doc.body, savedTitle: doc.title, savedTitleSource: doc.title_source, title: doc.title,
       titleSource: doc.title_source, revision: doc.revision, modified: doc.modified,
       loadKey: tab.loadKey + 1, status: 'saved', error: null, conflictRevision: null });
   }
 
-  return { queue, flush, clean, reload, hasEdits: key => pending.has(key) || running.has(key) };
+  function discardDraft(key) {
+    const tab = get(key);
+    if (!tab || tab.id || tab.status !== 'recovered' || running.has(key)) return false;
+    cancel(key);
+    pending.delete(key);
+    return true;
+  }
+
+  return { queue, flush, clean, reload, discardDraft, hasEdits: key => pending.has(key) || running.has(key) };
 }

@@ -40,13 +40,21 @@ fn watch(app: AppHandle) {
     let mut seen = store.stamps().unwrap_or_default();
     let mut sidecar = store.index_stamp();
     let mut previous = store.observe(&Default::default()).unwrap_or_default();
+    let mut failed = false;
+    let mut retry = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let Ok(now) = store.stamps() else { continue };
         let index = store.index_stamp();
-        if seen == now && sidecar == index {
+        let unavailable = store.history_unavailable();
+        if failed != unavailable {
+            failed = unavailable;
+            let _ = app.emit("history-unavailable", failed);
+        }
+        if seen == now && sidecar == index && !(failed && retry.elapsed().as_secs() >= 30) {
             continue;
         }
+        retry = std::time::Instant::now();
         let Ok(fresh) = store.observe(&previous) else { continue };
         for id in fresh.keys().chain(previous.keys().filter(|id| !fresh.contains_key(*id))) {
             if previous.get(id) != fresh.get(id) {
@@ -233,12 +241,24 @@ mod capture_focus {
     static PREVIOUS: AtomicI32 = AtomicI32::new(0);
 
     pub fn remember() {
-        if let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() {
-            let pid = app.processIdentifier();
-            if pid > 0 && pid != std::process::id() as i32 {
-                PREVIOUS.store(pid, Ordering::Relaxed);
-            }
-        }
+        let front = NSWorkspace::sharedWorkspace().frontmostApplication();
+        set_previous(front.map(|app| app.processIdentifier()).unwrap_or(0));
+    }
+
+    pub fn set_previous(pid: i32) {
+        let external = pid > 0 && pid != std::process::id() as i32;
+        PREVIOUS.store(if external { pid } else { 0 }, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn returning_to_txt_cancels_the_external_target() {
+        set_previous(2_000_000);
+        assert_eq!(PREVIOUS.load(Ordering::Relaxed), 2_000_000);
+        set_previous(std::process::id() as i32);
+        assert_eq!(PREVIOUS.load(Ordering::Relaxed), 0);
+        set_previous(2_000_000);
+        set_previous(0);
+        assert_eq!(PREVIOUS.load(Ordering::Relaxed), 0);
     }
 
     pub fn restore() {
@@ -246,7 +266,9 @@ mod capture_focus {
         // Don't steal focus if the user left TXT while saving.
         if pid > 0 && NSRunningApplication::currentApplication().isActive() {
             if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-                app.activateWithOptions(NSApplicationActivationOptions::empty());
+                // Ventura requires the flag. Newer macOS releases ignore it.
+                #[allow(deprecated)]
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
             }
         }
     }
@@ -480,6 +502,8 @@ pub fn run() {
                 capture_focus::restore();
             }
             if let tauri::WindowEvent::Focused(true) = event {
+                #[cfg(target_os = "macos")]
+                if window.label() != "w-capture" { capture_focus::set_previous(0); }
                 *LAST_FOCUSED.lock().unwrap() = window.label().to_string();
             }
         })
@@ -510,7 +534,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::versions, commands::snapshot, commands::restore_version, commands::pins, commands::set_pin,
+            commands::history_unavailable, commands::versions, commands::snapshot, commands::restore_version, commands::pins, commands::set_pin,
             commands::backlinks, commands::recovery, commands::checkpoint, commands::show_settings, commands::quick_capture,
             preferences::preferences, preferences::save_preferences, list_notes, read_note, create_note, save_note, trash_note, open_window, open_external, copy_text, reveal, search_keyword, search_semantic, embed_status, flush_embeddings, closed_notes, record_closed, forget_closed, set_appearance])
         .setup(|app| {

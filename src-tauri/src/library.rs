@@ -2,11 +2,15 @@
 use crate::notes::NoteMeta;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-pub struct Library(PathBuf, OnceLock<Mutex<Connection>>);
+pub struct Library {
+    path: PathBuf,
+    connection: OnceLock<Mutex<Connection>>,
+    init: Mutex<()>,
+}
 
 #[derive(Serialize)]
 pub struct Version {
@@ -31,15 +35,22 @@ fn error(e: rusqlite::Error) -> String {
 
 impl Library {
     pub fn new(support: &Path) -> Self {
-        Self(support.join("library.db"), OnceLock::new())
+        Self {
+            path: support.join("library.db"),
+            connection: OnceLock::new(),
+            init: Mutex::new(()),
+        }
     }
 
     fn open(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        if self.1.get().is_none() {
-            let db = self.connect()?;
-            let _ = self.1.set(Mutex::new(db));
+        if self.connection.get().is_none() {
+            // Serialize WAL/schema initialization, but allow retry after a failed open.
+            let _guard = self.init.lock().map_err(|_| "Local library lock failed")?;
+            if self.connection.get().is_none() {
+                let _ = self.connection.set(Mutex::new(self.connect()?));
+            }
         }
-        self.1
+        self.connection
             .get()
             .unwrap()
             .lock()
@@ -55,10 +66,12 @@ impl Library {
                 .truncate(false)
                 .write(true)
                 .mode(0o600)
-                .open(&self.0)
+                .open(&self.path)
                 .map_err(|e| e.to_string())?;
         }
-        let db = Connection::open(&self.0).map_err(error)?;
+        let db = Connection::open(&self.path).map_err(error)?;
+        db.busy_timeout(std::time::Duration::from_millis(300))
+            .map_err(error)?;
         db.execute_batch("PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS versions (
                 number INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, revision TEXT NOT NULL,
@@ -73,10 +86,38 @@ impl Library {
     // Run under the note-store lock, before replacing a file or when the
     // watcher sees a new disk revision. Repeated observations are cheap.
     pub fn remember(&self, meta: &NoteMeta, body: &str) -> Result<(), String> {
+        self.remember_batch([(meta, body)])
+    }
+
+    pub fn latest(&self) -> Result<HashMap<String, String>, String> {
+        let db = self.open()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT id, revision FROM versions WHERE number IN
+            (SELECT MAX(number) FROM versions GROUP BY id)",
+            )
+            .map_err(error)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)
+    }
+
+    pub fn remember_batch<'a>(
+        &self,
+        docs: impl IntoIterator<Item = (&'a NoteMeta, &'a str)>,
+    ) -> Result<(), String> {
         let mut db = self.open()?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(error)?;
+        for (meta, body) in docs {
+            Self::insert(&tx, meta, body)?;
+        }
+        tx.commit().map_err(error)
+    }
+
+    fn insert(tx: &rusqlite::Transaction<'_>, meta: &NoteMeta, body: &str) -> Result<(), String> {
         let last: Option<String> = tx
             .query_row(
                 "SELECT revision FROM versions WHERE id=? ORDER BY number DESC LIMIT 1",
@@ -106,7 +147,7 @@ impl Library {
             [&meta.id],
         )
         .map_err(error)?;
-        tx.commit().map_err(error)
+        Ok(())
     }
 
     pub fn versions(&self, id: &str) -> Result<Vec<Version>, String> {
@@ -174,7 +215,7 @@ impl Library {
     }
 
     pub fn windows(&self) -> Result<Vec<String>, String> {
-        self.strings("SELECT label FROM sessions ORDER BY rowid")
+        self.strings("SELECT label FROM sessions WHERE label LIKE 'w-%' ORDER BY rowid")
     }
 
     pub fn session(&self, label: &str) -> Result<Option<String>, String> {
@@ -186,8 +227,29 @@ impl Library {
             .map_err(error)
     }
 
-    pub fn checkpoint(&self, label: &str, payload: Option<String>) -> Result<(), String> {
-        let db = self.open()?;
+    pub fn checkpoint(
+        &self,
+        label: &str,
+        payload: Option<String>,
+        preserve: Option<&str>,
+    ) -> Result<(), String> {
+        let mut conn = self.open()?;
+        let db = conn.transaction().map_err(error)?;
+        if let Some(reason) = preserve {
+            // A transient read error gets a fresh window on the next launch.
+            // Keep malformed payloads available for repair outside the startup list.
+            let prefix = match reason {
+                "retry" => "w",
+                "damaged" => "damaged",
+                _ => return Err("Invalid recovery mode".into()),
+            };
+            let archived = format!("{prefix}-{}", uuid::Uuid::new_v4());
+            db.execute(
+                "UPDATE sessions SET label=? WHERE label=?",
+                params![archived, label],
+            )
+            .map_err(error)?;
+        }
         if let Some(payload) = payload {
             db.execute("INSERT INTO sessions VALUES(?,?) ON CONFLICT(label) DO UPDATE SET payload=excluded.payload",
                 params![label,payload]).map_err(error)?;
@@ -195,7 +257,7 @@ impl Library {
             db.execute("DELETE FROM sessions WHERE label=?", [label])
                 .map_err(error)?;
         }
-        Ok(())
+        db.commit().map_err(error)
     }
 }
 
@@ -207,8 +269,9 @@ mod tests {
     fn recover_windows_and_pins_independently() {
         let root = tempfile::tempdir().unwrap();
         let db = Library::new(root.path());
-        db.checkpoint("w-one", Some("draft".into())).unwrap();
-        db.checkpoint("w-two", Some("draft two".into())).unwrap();
+        db.checkpoint("w-one", Some("draft".into()), None).unwrap();
+        db.checkpoint("w-two", Some("draft two".into()), None)
+            .unwrap();
         db.pin("a", true).unwrap();
         db.pin("b", true).unwrap();
         db.pin("a", true).unwrap();
@@ -216,7 +279,7 @@ mod tests {
         assert_eq!(db.pins().unwrap(), ["b", "a"]);
         db.pin("a", false).unwrap();
         assert_eq!(db.pins().unwrap(), ["b"]);
-        db.checkpoint("w-one", None).unwrap();
+        db.checkpoint("w-one", None, None).unwrap();
         assert_eq!(db.windows().unwrap(), ["w-two"]);
         assert_eq!(db.session("w-two").unwrap().unwrap(), "draft two");
     }
@@ -297,5 +360,41 @@ mod tests {
         let list = store.library.versions(&doc.meta.id).unwrap();
         assert_eq!(list.len(), 50);
         assert_eq!(list[49].revision, "5");
+    }
+
+    #[test]
+    fn checkpoint_quarantines_corrupt_sessions_but_retries_unread_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Library::new(root.path());
+        db.checkpoint("w-capture", Some("{".into()), None).unwrap();
+        db.checkpoint("w-capture", Some("unsaved".into()), Some("damaged"))
+            .unwrap();
+        assert_eq!(db.windows().unwrap(), ["w-capture"]);
+        assert_eq!(
+            db.strings("SELECT payload FROM sessions WHERE label LIKE 'damaged-%'")
+                .unwrap(),
+            ["{"]
+        );
+        db.checkpoint("w-capture", None, Some("retry")).unwrap();
+        let retry = db.windows().unwrap();
+        assert_eq!(retry.len(), 1);
+        assert!(uuid::Uuid::parse_str(retry[0].strip_prefix("w-").unwrap()).is_ok());
+        assert_eq!(db.session(&retry[0]).unwrap().as_deref(), Some("unsaved"));
+    }
+
+    #[test]
+    fn concurrent_open_and_checkpoint_are_serialized() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Library::new(root.path());
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let db = &db;
+                scope.spawn(move || {
+                    db.checkpoint(&format!("w-{i}"), Some("payload".into()), None)
+                        .unwrap()
+                });
+            }
+        });
+        assert_eq!(db.windows().unwrap().len(), 8);
     }
 }

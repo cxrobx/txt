@@ -35,7 +35,7 @@ export default function LibraryDialog({ tab, mode, onClose, onOpen, onRestore })
     const doc = await invoke('create_note', { name: version.title + ' copy', body: version.body, kind: tab.kind });
     onOpen(doc.id);
   });
-  return <dialog ref={ref} className="library" aria-labelledby="library-title"
+  return <dialog ref={ref} className="library library-dialog" aria-busy={busy} aria-labelledby="library-title"
     onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}
     onClick={e => { if (e.target === ref.current && !busy) onClose(); }}>
     <section>

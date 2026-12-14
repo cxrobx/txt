@@ -114,19 +114,27 @@ const RichText = forwardRef(function RichText({ body, visible, onChange, onOpenL
     },
     text: () => editor?.getText(),
     find: (query, exact) => editor ? richMatches(editor.state.doc, query, exact) : [],
-    highlight: (ranges, active) => {
+    highlight: (ranges, active, reveal) => {
       if (!editor || editor.isDestroyed) return;
       editor.view.dispatch(editor.state.tr.setMeta(findKey, { ranges, active }).setMeta('addToHistory', false));
-      editor.view.dom.querySelector('.match.current')?.scrollIntoView({ block: 'nearest' });
+      if (reveal) editor.view.dom.querySelector('.match.current')?.scrollIntoView({ block: 'nearest' });
     },
     replace: (ranges, replacement) => {
-      const tr = editor.state.tr;
+      const tr = editor.state.tr.setStoredMarks(null);
       for (const { from, to } of [...ranges].reverse()) tr.insertText(replacement, from, to);
       editor.view.dispatch(tr);
     },
     isEmpty: () => editor?.isEmpty ?? true,
   }), [editor]);
   const run = command => { command(editor.chain().focus()).run(); setMenu(null); };
+  useEffect(() => {
+    if (!visible || !menu || menu === 'link') return;
+    const dismiss = e => {
+      if (e.key === 'Escape') { e.preventDefault(); setMenu(null); }
+    };
+    document.addEventListener('keydown', dismiss, true);
+    return () => document.removeEventListener('keydown', dismiss, true);
+  }, [menu, visible]);
   const toggleMenu = value => { setMenu(old => old === value ? null : value); };
   const openLink = () => { if (!editor) return; setLink(editor.getAttributes('link').href || ''); setLinkError(''); setMenu('link'); setLinkRequest(value => value + 1); };
   editLink.current = openLink;

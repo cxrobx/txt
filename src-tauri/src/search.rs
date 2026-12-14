@@ -44,22 +44,23 @@ impl Query {
                     }
                     "title" => q.titles.push(arg.into()),
                     "type" => {
-                        q.kind = Some(
-                            match arg {
-                                "md" | "markdown" => "md",
-                                "txt" | "text" => "txt",
-                                _ => return Err("Use type:md or type:txt".into()),
-                            }
-                            .into(),
-                        )
+                        let kind = match arg {
+                            "md" | "markdown" => "md",
+                            "txt" | "text" => "txt",
+                            _ => return Err("Use type:md or type:txt".into()),
+                        };
+                        if q.kind.as_deref().is_some_and(|k| k != kind) {
+                            return Err("Choose just one file type, md or txt.".into());
+                        }
+                        q.kind = Some(kind.into());
                     }
                     "before" | "after" => {
                         let day = NaiveDate::parse_from_str(arg, "%Y-%m-%d")
                             .map_err(|_| format!("Use {key}:YYYY-MM-DD with a valid date"))?;
                         if key == "after" {
-                            q.after = Some(day);
+                            q.after = Some(q.after.map_or(day, |d| d.max(day)));
                         } else {
-                            q.before = Some(day);
+                            q.before = Some(q.before.map_or(day, |d| d.min(day)));
                         }
                     }
                     _ => {
@@ -204,5 +205,25 @@ mod tests {
             .unwrap();
         s.create(None, &format!("{link}extra"), "txt").unwrap();
         assert_eq!(backlinks(&s, &note.meta.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn repeated_filters_intersect_regardless_of_order() {
+        let a =
+            Query::parse("after:2026-06-01 after:2026-01-01 before:2026-07-01 before:2027-01-01")
+                .unwrap();
+        let b =
+            Query::parse("before:2027-01-01 before:2026-07-01 after:2026-01-01 after:2026-06-01")
+                .unwrap();
+        assert_eq!(a.before, b.before);
+        assert_eq!(a.after, b.after);
+        assert_eq!(a.before.unwrap().to_string(), "2026-07-01");
+        assert_eq!(a.after.unwrap().to_string(), "2026-06-01");
+        assert_eq!(
+            Query::parse("type:text type:txt").unwrap().kind.as_deref(),
+            Some("txt")
+        );
+        assert!(Query::parse("type:markdown type:txt").is_err());
+        assert!(Query::parse(r#""incomplete"#).is_err());
     }
 }

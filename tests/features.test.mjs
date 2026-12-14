@@ -84,3 +84,53 @@ test('a completed title clear is recognized by its derived title after a crash',
   const result = await restoreWindow(data, read, fromDoc, draft);
   assert.equal(result.tabs[0].status, 'saved');
 });
+
+test('a second crash cannot accept the external revision or promote a stale title', async () => {
+  const disk = { id: 'two', body: 'other', title: 'External', revision: 'v2', title_source: 'manual' };
+  const recover = async tab => {
+    const { tabs } = await restoreWindow(snapshotWindow([tab], tab.key), async () => disk,
+      doc => ({ ...fromDoc(doc), savedTitle: doc.title, savedBody: doc.body }), draft);
+    return tabs[0];
+  };
+  let restored = { ...dirty, title: 'Old' };
+  for (let i = 0; i < 3; ++i) {
+    restored = await recover(restored);
+    assert.equal(restored.status, 'conflict');
+    assert.equal(restored.revision, 'v1');
+    assert.equal(restored.savedTitle, 'Old');
+    assert.equal(restored.conflictRevision, 'v2');
+    assert.deepEqual(restored.work, { body: 'my edit' });
+  }
+  const legacy = await recover({ ...restored, revision: 'v2' });
+  assert.equal(legacy.status, 'conflict');
+});
+
+test('a typed title identical to a derived title stays manual after recovery', async () => {
+  const data = snapshotWindow([{ ...dirty, savedTitle: dirty.title, savedTitleSource: 'derived' }], 2);
+  const read = async () => ({ id: dirty.id, body: dirty.body, title: dirty.title, title_source: 'derived', revision: 'v1' });
+  const { tabs } = await restoreWindow(data, read, fromDoc, draft);
+  assert.equal(tabs[0].work.title, dirty.title);
+});
+
+test('checkpoint queue resumes after a rejected write', async () => {
+  const errors = [], writes = [];
+  const save = checkpointer(async value => {
+    if (!value) throw Error('temporary');
+    writes.push(value);
+  }, e => errors.push(e.message));
+  await save(null);
+  await save('next');
+  assert.deepEqual(errors, ['temporary']);
+  assert.deepEqual(writes, ['next']);
+});
+
+test('a missing auto-titled original does not block the remaining recovered tabs', async () => {
+  const data = snapshotWindow([{ ...dirty, titleSource: 'auto' }, clean], 2);
+  const result = await restoreWindow(data, async id => id === 'one' ? clean : null, fromDoc, draft);
+  assert.equal(result.tabs.length, 2);
+  assert.deepEqual(result.tabs[0].work, { body: 'my edit' });
+});
+
+test('malformed tab values are quarantined before reaching an editor', async () => {
+  await assert.rejects(restoreWindow('{"tabs":[{"body":1234}]}', async () => null, fromDoc, draft), /Invalid recovery/);
+});

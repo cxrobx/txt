@@ -5,7 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -65,6 +66,7 @@ pub struct Store {
     pub dir: PathBuf,
     index_path: PathBuf,
     pub library: crate::library::Library,
+    history_failed: AtomicBool,
     cache: Mutex<HashMap<String, Cached>>,
 }
 
@@ -105,7 +107,7 @@ impl Store {
         let _ = fs::create_dir_all(&dir);
         let _ = fs::create_dir_all(&support);
         let index_path = support.join("index.json");
-        Store { dir, index_path, library: crate::library::Library::new(&support), cache: Mutex::default() }
+        Store { dir, index_path, history_failed: AtomicBool::new(false), library: crate::library::Library::new(&support), cache: Mutex::default() }
     }
 
     fn index(&self) -> Result<LockedIndex, String> {
@@ -252,17 +254,61 @@ impl Store {
         crate::search::Query::parse(query)?.search(self, limit)
     }
 
-    /// Take a baseline and then record only changed notes, in file-write order.
+    pub fn history_unavailable(&self) -> bool {
+        self.history_failed.load(Ordering::Relaxed)
+    }
+
+    fn history_error(&self, error: String) {
+        if !self.history_failed.swap(true, Ordering::Relaxed) {
+            eprintln!("txt: version history unavailable: {error}");
+        }
+    }
+
+    // Sidecar failures must not prevent edits to plain files or hide changes
+    // from the watcher. Keep the revision checks on file writes independent.
+    fn before_change(&self, meta: &NoteMeta, body: &str) {
+        if let Err(error) = self.library.remember(meta, body) {
+            self.history_error(error);
+        }
+    }
+
     pub fn observe(&self, previous: &HashMap<String, String>) -> Result<HashMap<String, String>, String> {
-        let mut locked = self.index()?;
+        let notes = self.list()?;
         let mut fresh = HashMap::new();
-        for note in self.catalog(&mut locked.index)? {
-            if previous.get(&note.id) != Some(&note.revision) {
-                if let Some((current, body)) = self.meta_for(Path::new(&note.path), &mut locked.index, &mut false) {
-                    if current.revision == note.revision { self.library.remember(&current, &body)?; }
+        let mut duplicate = HashSet::new();
+        for note in &notes {
+            if fresh.insert(note.id.clone(), note.revision.clone()).is_some() {
+                duplicate.insert(&note.id);
+            }
+        }
+        for id in &duplicate { fresh.remove(*id); }
+        // On launch or after a failure, compare against one query of the
+        // stored revisions. Avoid re-reading unchanged bodies for history.
+        let retry = self.history_failed.swap(false, Ordering::Relaxed);
+        let latest;
+        let known = if previous.is_empty() || retry {
+            match self.library.latest() {
+                Ok(map) => { latest = map; &latest }
+                Err(e) => { self.history_error(e); return Ok(fresh); }
+            }
+        } else { previous };
+        let changed: Vec<_> = notes.iter().filter(|n| !duplicate.contains(&n.id)
+            && known.get(&n.id) != Some(&n.revision)).collect();
+        // Bound lock hold time and WAL commits. Recheck each target under
+        // the store lock so an intervening MCP save cannot reorder history.
+        for batch in changed.chunks(32) {
+            let mut locked = self.index()?;
+            let docs: Vec<_> = batch.iter().filter_map(|note| {
+                let mut dirty = false;
+                let doc = self.meta_for(Path::new(&note.path), &mut locked.index, &mut dirty)?;
+                (!dirty && doc.0.id == note.id && doc.0.revision == note.revision).then_some(doc)
+            }).collect();
+            if !docs.is_empty() {
+                if let Err(error) = self.library.remember_batch(docs.iter().map(|(m,b)| (m,b.as_str()))) {
+                    self.history_error(error);
+                    break;
                 }
             }
-            fresh.insert(note.id, note.revision);
         }
         Ok(fresh)
     }
@@ -312,7 +358,7 @@ impl Store {
         if body.is_none() && meta.title_source == "manual" {
             return Err("the note has a title of its own".into());
         }
-        self.library.remember(&meta, &doc.body)?;
+        self.before_change(&meta, &doc.body);
         let path = Path::new(&meta.path);
         let body = body.unwrap_or(&doc.body);
         let title = title.map(|t| t.trim().to_string());
@@ -396,14 +442,18 @@ impl Store {
 
     /// Moves the file to the macOS Trash, where Finder can put it back.
     pub fn trash(&self, id: &str, expected: &str) -> Result<(), String> {
+        let trash = dirs::home_dir().ok_or("No home folder")?.join(".Trash");
+        self.trash_into(id, expected, &trash)
+    }
+
+    fn trash_into(&self, id: &str, expected: &str, trash: &Path) -> Result<(), String> {
         let mut locked = self.index()?;
         let doc = self.find(&mut locked.index, id)?;
         if doc.meta.revision != expected {
             return Err("conflict: the file changed before it could be moved to Trash".into());
         }
-        self.library.remember(&doc.meta, &doc.body)?;
+        self.before_change(&doc.meta, &doc.body);
         let path = PathBuf::from(doc.meta.path);
-        let trash = dirs::home_dir().ok_or("No home folder")?.join(".Trash");
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let mut dest = trash.join(&name);
         let mut n = 2;
@@ -411,7 +461,7 @@ impl Store {
             dest = trash.join(format!("{n} {name}"));
             n += 1;
         }
-        fs::rename(&path, &dest).map_err(|e| e.to_string())
+        fs::rename(path, &dest).map_err(|e| e.to_string())
     }
 }
 
@@ -808,4 +858,50 @@ mod tests {
         assert!(s.save(&a.meta.id, "lost", None, &a.meta.revision).unwrap_err().contains("Multiple files"));
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn history_failure_does_not_break_reload_save_or_trash() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let store = Store::new(dir.join("notes"), dir.join("support"));
+        let db = dir.join("support/library.db");
+        fs::create_dir(&db).unwrap();
+        let doc = store.create(None, "original", "md").unwrap();
+        let id = &doc.meta.id;
+        let first = store.observe(&HashMap::new()).unwrap();
+        assert!(store.history_unavailable());
+        let saved = store.save(id, "edited", None, &doc.meta.revision).unwrap();
+        assert!(store.save(id, "stale", None, &doc.meta.revision).is_err());
+        assert_eq!(store.read(id).unwrap().body, "edited");
+        let next = store.observe(&first).unwrap();
+        assert_ne!(first[id], next[id]);
+        assert_eq!(next[id], saved.revision);
+        store.trash_into(id, &saved.revision, dir).unwrap();
+        assert!(store.read(id).is_err());
+        let new = store.create(None, "body", "txt").unwrap();
+        let current = store.observe(&next).unwrap();
+        fs::remove_dir(db).unwrap();
+        store.observe(&current).unwrap();
+        assert!(!store.history_unavailable());
+        let changed = store.save(&new.meta.id, "last", None, &new.meta.revision).unwrap();
+        store.trash_into(&new.meta.id, &changed.revision, dir).unwrap();
+        assert_eq!(store.library.versions(&new.meta.id).unwrap()[0].preview,"last");
+    }
+
+    #[test]
+    fn duplicate_ids_are_skipped_until_unambiguous() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Store::new(root.path().join("notes"), root.path().join("support"));
+        let doc = s.create(None, "original", "md").unwrap();
+        let second = s.dir.join("extra.md");
+        fs::write(&second, format!("---\nid: {}\n---\n\nsecond",doc.meta.id)).unwrap();
+        let previous = s.observe(&HashMap::new()).unwrap();
+        assert!(!previous.contains_key(&doc.meta.id));
+        assert!(s.library.versions(&doc.meta.id).unwrap().is_empty());
+        fs::remove_file(second).unwrap();
+        s.observe(&previous).unwrap();
+        s.observe(&HashMap::new()).unwrap();
+        assert_eq!(s.library.versions(&doc.meta.id).unwrap().len(), 1);
+    }
+
 }

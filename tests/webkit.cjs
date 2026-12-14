@@ -44,7 +44,10 @@ const path = require('node:path');
             await window.fire('pins-changed');
             return;
           }
-          if (cmd === 'versions') return [{ number: 1, saved: Date.now(), title: 'Old version', preview: 'Preview' }];
+          if (cmd === 'versions') return [
+            { number: 2, saved: Date.now(), title: 'Newest version', revision: notes[0].revision },
+            { number: 1, saved: Date.now(), title: 'Old version', preview: 'Preview', revision: 'older' },
+          ];
           if (cmd === 'snapshot') return { body: 'Restored text', title: 'Old version' };
           if (cmd === 'restore_version') return { ...notes[0], body: 'Restored text', revision: 'r5' };
           if (cmd === 'backlinks') return [notes[1]];
@@ -61,9 +64,21 @@ const path = require('node:path');
             return;
           }
           if (cmd === 'checkpoint') {
+            if (a.preserve) window.preserved = a.preserve;
             window.draft = a.payload;
             return;
           }
+          if (cmd === 'flush_embeddings' && window.pauseClose)
+            await new Promise(resolve => { window.finishClose = resolve; });
+          if (cmd === 'recovery' && location.search.includes('twice')) {
+            return sessionStorage.getItem('conflict') ?? JSON.stringify({
+              active: 0,
+              tabs: [{ id: 'Beta', kind: 'txt', body: 'my draft', revision: 'r0', savedTitle: 'Base',
+                title: 'Base', titleSource: 'manual', status: 'dirty' }],
+            });
+          }
+          if (cmd === 'recovery' && location.search.includes('malformed')) return '{';
+          if (cmd === 'recovery' && location.search.includes('transient')) throw 'database busy';
           if (cmd === 'recovery' && location.search.includes('recover'))
             return JSON.stringify({
               active: 0,
@@ -129,6 +144,15 @@ const path = require('node:path');
     assert.deepEqual(await page.evaluate(() => window.pins), []);
     await menu('history');
     await page.getByText('Old version').click();
+    assert.equal(await page.getByText('Newest version').count(), 0);
+    await button('Restore this version').waitFor();
+    await menu('switch');
+    assert.equal(await input.count(), 0);
+    await menu('backlinks');
+    await page.locator('.library-list button', { hasText: 'Beta' }).waitFor();
+    assert.equal(await button('Restore this version').count(), 0);
+    await menu('history');
+    await page.getByText('Old version').click();
     await button('Restore this version').click();
     await page.getByText('Restored text').waitFor();
     await menu('backlinks');
@@ -154,22 +178,66 @@ const path = require('node:path');
     assert.equal(await body.inputValue(), 'done done');
     await button('Close find').click();
     await menu('save');
+
+    // Live font changes and rescans must not hide the end or move the caret.
+    const longText = 'line of sample text '.repeat(300) + ' last-hit last-hit';
+    await body.fill(longText);
+    await page.evaluate(() => window.fire('preferences-changed', {
+      editor: { font: 'mono', size: 24, width: 720, delay: 5000 }, meaning: false,
+    }));
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('textarea')).fontSize === '24px');
+    assert(await body.evaluate(el => el.clientHeight >= el.scrollHeight - 1));
+    await menu('find');
+    await search.fill('last-hit');
+    await page.waitForFunction(() => document.querySelector('.note-scroll').scrollTop > 100);
+    await button('Next match').click();
+    await page.getByText('2 / 2', { exact: true }).waitFor();
+    await body.focus();
+    await body.evaluate(el => { el.setSelectionRange(0, 0); document.querySelector('.note-scroll').scrollTop = 0; });
+    await page.keyboard.insertText('typed ');
+    await page.waitForFunction(() => document.querySelector('.find-mirror')?.textContent.startsWith('typed '));
+    assert(await page.evaluate(() => document.querySelector('.note-scroll').scrollTop < 100));
+    await menu('prev-tab');
+    await page.locator('.note:not([hidden]) .rich-body').waitFor();
+    await menu('next-tab');
+    await page.getByText('1 / 2', { exact: true }).waitFor();
+    await button('Close find').click();
+    await body.fill('empty me');
+    await menu('replace');
+    await search.fill('empty me');
+    await replacement.fill('');
+    await button('Replace all').click();
+    assert.equal(await body.inputValue(), '');
+    await button('Close find').click();
     await page.setViewportSize({ width: 360, height: 260 });
     await button('Note actions').click();
     assert(await page.evaluate(() => document.querySelector('.tool-menu').getBoundingClientRect().left >= 0));
     await page.goto('http://txt.test/index.html?settings=1');
+    await page.getByLabel('Automatic titles model').fill('');
     await page.getByLabel('Automatic titles', { exact: true }).uncheck();
     await page.getByLabel('Body font').selectOption('mono');
     await button('Save settings').click();
     assert.equal(await page.evaluate(() => window.newSettings.editor.font), 'mono');
     assert.equal(await page.evaluate(() => window.newSettings.titles), false);
     await page.goto('http://txt.test/index.html?capture=1');
-    await body.fill('quick draft');
-    await page.waitForFunction(() => window.draft?.includes('quick draft'));
+    await body.fill('quick quick');
+    await button('All tabs').click();
+    await page.keyboard.press('Escape');
+    await page.locator('.tab-menu').waitFor({ state: 'hidden' });
+    assert(!(await page.evaluate(() => window.calls.includes('plugin:window|close'))));
+    await menu('replace');
+    await search.fill('quick');
+    await page.getByText('1 / 2', { exact: true }).waitFor();
+    await replacement.fill('draft');
+    await replacement.press('Meta+Enter');
+    assert.equal(await body.innerText(), 'draft draft');
+    assert(!(await page.evaluate(() => window.calls.includes('plugin:window|close'))));
+    await button('Close find').click();
+    await page.waitForFunction(() => window.draft?.includes('draft draft'));
     await page.keyboard.press('Meta+Enter');
     await page.waitForFunction(() => window.calls.includes('plugin:window|destroy'));
     assert.equal(await page.evaluate(() => window.draft), null);
-    assert.equal(await page.evaluate(() => window.createdBody), 'quick draft');
+    assert.equal(await page.evaluate(() => window.createdBody), 'draft draft');
     await page.goto('http://txt.test/index.html?recover=1');
     await page.getByText('Save edits').waitFor();
     assert.equal(await body.innerText(), 'lost work');
@@ -178,6 +246,53 @@ const path = require('node:path');
     assert(!(await page.evaluate(() => window.calls.includes('create_note'))));
     await button('Save edits').click();
     await page.getByText('Saved', { exact: true }).waitFor();
+    await page.goto('http://txt.test/index.html?recover=1');
+    await button('Discard draft…').click();
+    await button('Cancel').click();
+    assert.equal(await body.innerText(), 'lost work');
+    await button('Discard draft…').click();
+    await button('Discard draft').click();
+    await page.getByText('New note', { exact: true }).waitFor();
+    await page.waitForFunction(() => window.draft === null);
+    assert(!(await page.evaluate(() => window.calls.includes('create_note'))));
+
+    for (const [scenario, expected] of [['transient', 'retry'], ['malformed', 'damaged']]) {
+      await page.goto('http://txt.test/index.html?' + scenario);
+      await page.waitForFunction(() => window.preserved);
+      assert.equal(await page.evaluate(() => window.preserved), expected);
+      await body.fill('recoverable again');
+      await page.waitForFunction(() => window.draft?.includes('recoverable again'));
+    }
+
+    // Trigger an edit after the first close flush. The second check must
+    // veto the close and capture that edit even without another keystroke.
+    await page.goto('http://txt.test/index.html?note=Beta');
+    await body.waitFor();
+    await page.evaluate(() => {
+      window.pauseClose = true;
+      window.closing = window.fire('tauri://close-requested');
+    });
+    await page.waitForFunction(() => Boolean(window.finishClose));
+    await body.fill('edited during close');
+    await page.evaluate(() => { window.finishClose(); return window.closing; });
+    assert(await page.evaluate(() => window.draft?.includes('edited during close')));
+    assert(!(await page.evaluate(() => window.calls.includes('plugin:window|destroy'))));
+
+    // Replay the actual checkpoint produced on first launch, with a newer
+    // file on disk. A normal Save must never mean Keep mine.
+    await page.goto('http://txt.test/index.html?twice');
+    await button('Keep mine').waitFor();
+    await page.waitForFunction(() => window.draft?.includes('conflict'));
+    await page.evaluate(() => sessionStorage.setItem('conflict', window.draft));
+    await page.reload();
+    await button('Keep mine').waitFor();
+    await menu('save');
+    assert(!(await page.evaluate(() => window.calls.includes('save_note'))));
+    assert.equal(await body.inputValue(), 'my draft');
+    await button('Load theirs').click();
+    await page.getByText('Saved', { exact: true }).waitFor();
+    assert.equal(await body.inputValue(), 'original Beta');
+
     // Failed saves must block tab replacement and window close.
     await page.setViewportSize({ width: 620, height: 680 });
     await page.goto('http://txt.test/index.html?note=Alpha');

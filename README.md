@@ -33,13 +33,13 @@ Open **Note actions** (… or the pin icon) in the tab bar, or use the shortcuts
 | ⇧⌘B | Show other saved notes linking here. Use ⇧⌘C to copy a link. |
 | ⇧⌘H | Preview older versions, open a separate copy or restore the original. Restoring also records the version you replace. |
 
-In ⌘P or the MCP search tool, try `title:"project plan" type:md "next steps" after:2026-01-01 before:2026-02-01`. All conditions must match. Dates use the file's local modification day and exclude the specified dates. Type accepts `txt` or `md`. A quoted phrase matches consecutive text, ignoring case. Filters and phrases skip related results.
+In ⌘P or the MCP search tool, try `title:"project plan" type:md "next steps" after:2026-01-01 before:2026-02-01`. All conditions must match. Repeated date filters use the narrowest interval. Conflicting file types show an error. Dates use the file's local modification day and exclude the specified dates. Type accepts `txt` or `md`. A quoted phrase matches consecutive text, ignoring case. Filters and phrases skip related results.
 
 ### History and recovery
 
-txt records the previous title and body before a save, including an auto title or an MCP edit. While running, it also watches the folder about once a second. Edits from other tools between scans can be missed. History starts when this version first sees a note. It keeps up to 50 snapshots per note including the latest observed version.
+txt records the previous title and body before a save, including an auto title or an MCP edit. While running, it also watches the folder about once a second. Edits from other tools between scans can be missed. History starts when this version first sees a note. It keeps up to 50 snapshots per note including the latest observed version. If you see **History unavailable**, note files still save and reload. Some revisions may be missing. The app retries history automatically.
 
-After an unexpected exit, txt reopens the tabs from its last completed checkpoint. Review recovered edits before saving. If the file also changed, you can save a copy or choose which version to keep. Cleanly closed windows clear their checkpoints. The last keystrokes before a crash may be missing.
+After an unexpected exit, txt reopens the tabs from its last completed checkpoint. Review recovered edits before saving. If the file also changed, you can save a copy or choose which version to keep. That choice stays open across restarts. For a recovered draft with no original file, choose **Discard draft…** and confirm to remove it without creating a note. Cleanly closed windows clear their checkpoints. The last keystrokes before a crash may be missing.
 
 Pins, checkpoints and history live in `~/Library/Application Support/com.cx.txt/library.db`. This local SQLite file contains readable copies of note text, including history that can remain after you move a note to Trash. Include the support folder in backups if you want to keep this data.
 

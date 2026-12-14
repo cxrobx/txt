@@ -5,7 +5,7 @@ export function snapshotWindow(tabs, active) {
     if (t.id && t.status === 'saved') return { id: t.id };
     if (!t.id && !t.body && !t.title) return {};
     return { id: t.id, kind: t.kind, revision: t.revision, body: t.body, title: t.title,
-      titleSource: t.titleSource, savedTitle: t.savedTitle, name: t.name, status: t.status };
+      titleSource: t.titleSource, savedTitle: t.savedTitle, savedTitleSource: t.savedTitleSource, name: t.name, status: t.status };
   });
   if (!entries.some(t => t.id || t.body || t.title)) return null;
   return JSON.stringify({ active: tabs.findIndex(t => t.key === active), tabs: entries });
@@ -13,6 +13,11 @@ export function snapshotWindow(tabs, active) {
 
 export async function restoreWindow(payload, read, fromDoc, draft) {
   const session = JSON.parse(payload);
+  if (!Array.isArray(session?.tabs) || session.tabs.some(t =>
+    !t || typeof t !== 'object' || Array.isArray(t) ||
+    [t.id, t.body, t.title, t.name].some(value => value != null && typeof value !== 'string'))) {
+    throw new Error('Invalid recovery data');
+  }
   const tabs = [];
   let active;
   for (const [i, saved] of session.tabs.entries()) {
@@ -22,14 +27,20 @@ export async function restoreWindow(payload, read, fromDoc, draft) {
     if (saved.body != null) {
       const typed = saved.titleSource === 'manual' ? saved.title : saved.titleSource === 'derived' ? '' : null;
       // A replacement file needs its own title even if only the body was dirty.
-      const titleChange = typed != null && (!disk || saved.title !== saved.savedTitle);
-      const titleSaved = typed === '' ? disk?.title_source === 'derived' : disk?.title === typed?.trim();
+      const titleChange = typed != null && (!disk || saved.title !== saved.savedTitle ||
+        (saved.savedTitleSource != null && saved.titleSource !== saved.savedTitleSource));
+      const titleSaved = disk && (typed === '' ? disk.title_source === 'derived'
+        : disk.title === typed?.trim() && disk.title_source !== 'derived' && disk.title_source !== 'auto');
       const matches = disk && disk.body === saved.body && (!titleChange || titleSaved);
       if (!matches && saved.status !== 'saved') {
         // Only explicit approval can replace a disk revision that differs
         // from the one seen when the draft was written.
-        const conflict = disk && disk.revision !== saved.revision;
+        // Older checkpoints may contain the conflicting disk revision
+        // as the base. Keep unresolved conflicts explicit even for those rows.
+        const conflict = disk && (saved.status === 'conflict' || disk.revision !== saved.revision);
         tab = { ...tab, kind: saved.kind, body: saved.body, title: saved.title, titleSource: saved.titleSource,
+          revision: saved.revision, savedTitle: saved.savedTitle, savedTitleSource: saved.savedTitleSource,
+          savedBody: conflict ? undefined : tab.savedBody,
           status: conflict ? 'conflict' : 'recovered', conflictRevision: conflict ? disk.revision : null,
           work: { body: saved.body, ...(titleChange ? { title: typed } : {}) } };
       }
