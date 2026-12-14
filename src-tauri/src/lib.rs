@@ -30,37 +30,32 @@ fn changed(app: &AppHandle, id: &str, by: &str) {
     let _ = app.emit("notes-changed", Changed { id: id.into(), by: by.into() });
 }
 
-/// Notices edits made outside this app (an agent through txt-mcp, another
-/// editor, a sync) and tells open windows, which reload any tab with nothing
-/// unsaved. Polls modified times once a second: ~150 `stat` calls, no reads,
-/// and no extra dependency. Saves from txt itself show up here too, and are
-/// ignored by the windows because the tab already has that modified time.
+/// Poll metadata only. A title change for a plain note touches index.json
+/// alone. Diff by id and revision so a rename never looks like a deletion.
 fn watch(app: AppHandle) {
     let store = app.state::<Store>();
-    let mut seen = store.stamps();
-    // File name → id, so a deleted file can still be named to the windows.
-    let mut ids: std::collections::HashMap<String, String> = store.list().into_iter().map(|n| (n.file, n.id)).collect();
+    let mut seen = store.stamps().unwrap_or_default();
+    let mut sidecar = store.index_stamp();
+    let revisions = |notes: Vec<NoteMeta>| notes.into_iter().map(|n| (n.id, n.revision)).collect::<std::collections::HashMap<_, _>>();
+    let mut previous = revisions(store.list().unwrap_or_default());
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let now = store.stamps();
-        let moved: Vec<String> = now
-            .iter()
-            .filter(|(f, t)| seen.get(*f) != Some(t))
-            .map(|(f, _)| f.clone())
-            .chain(seen.keys().filter(|f| !now.contains_key(*f)).cloned())
-            .collect();
-        seen = now;
-        if moved.is_empty() {
+        let Ok(now) = store.stamps() else { continue };
+        let index = store.index_stamp();
+        if seen == now && sidecar == index {
             continue;
         }
-        let fresh: std::collections::HashMap<String, String> = store.list().into_iter().map(|n| (n.file, n.id)).collect();
-        for file in moved {
-            if let Some(id) = fresh.get(&file).or_else(|| ids.get(&file)) {
+        let Ok(notes) = store.list() else { continue };
+        let fresh = revisions(notes);
+        for id in fresh.keys().chain(previous.keys().filter(|id| !fresh.contains_key(*id))) {
+            if previous.get(id) != fresh.get(id) {
                 app.state::<Index>().touch(id);
                 changed(&app, id, "disk");
             }
         }
-        ids = fresh;
+        seen = now;
+        sidecar = index;
+        previous = fresh;
     }
 }
 
@@ -68,7 +63,7 @@ fn watch(app: AppHandle) {
 // or a macOS privacy prompt for ~/Documents must not freeze every window.
 #[tauri::command]
 async fn list_notes(store: tauri::State<'_, Store>) -> Result<Vec<NoteMeta>, String> {
-    Ok(store.list())
+    store.list()
 }
 
 #[tauri::command]
@@ -77,8 +72,8 @@ async fn read_note(store: tauri::State<'_, Store>, id: String) -> Result<NoteDoc
 }
 
 #[tauri::command]
-async fn create_note(app: AppHandle, window: WebviewWindow, store: tauri::State<'_, Store>, index: tauri::State<'_, Index>, name: Option<String>) -> Result<NoteDoc, String> {
-    let doc = store.create(name)?;
+async fn create_note(app: AppHandle, window: WebviewWindow, store: tauri::State<'_, Store>, index: tauri::State<'_, Index>, name: Option<String>, body: String, kind: String) -> Result<NoteDoc, String> {
+    let doc = store.create(name, &body, &kind)?;
     index.touch(&doc.meta.id);
     changed(&app, &doc.meta.id, window.label());
     Ok(doc)
@@ -89,21 +84,20 @@ async fn save_note(
     app: AppHandle,
     window: WebviewWindow,
     store: tauri::State<'_, Store>,
-    index: tauri::State<'_, Index>,
     id: String,
     body: String,
     title: Option<String>,
-    expected_modified: Option<u64>,
+    expected_revision: String,
 ) -> Result<NoteMeta, String> {
-    let meta = store.save(&id, &body, title, false, expected_modified)?;
-    index.touch(&id);
+    let meta = store.save(&id, &body, title, &expected_revision)?;
+    app.state::<Index>().touch(&id);
     changed(&app, &id, window.label());
     Ok(meta)
 }
 
 #[tauri::command]
-async fn trash_note(app: AppHandle, window: WebviewWindow, store: tauri::State<'_, Store>, id: String) -> Result<(), String> {
-    store.trash(&id)?;
+async fn trash_note(app: AppHandle, window: WebviewWindow, store: tauri::State<'_, Store>, id: String, expected_revision: String) -> Result<(), String> {
+    store.trash(&id, &expected_revision)?;
     changed(&app, &id, window.label());
     Ok(())
 }
@@ -138,14 +132,14 @@ fn set_appearance(app: AppHandle, choice: String) {
 
 #[tauri::command]
 async fn search_keyword(store: tauri::State<'_, Store>, query: String) -> Result<Vec<KeywordHit>, String> {
-    Ok(store.keyword_search(&query, 60))
+    store.keyword_search(&query, 60)
 }
 
 /// Can take a few seconds when the model has to load; the switcher shows
 /// keyword results meanwhile.
 #[tauri::command]
-async fn search_semantic(index: tauri::State<'_, Index>, query: String) -> Result<Vec<Hit>, String> {
-    index.search(&query, 8)
+async fn search_semantic(app: AppHandle, query: String) -> Result<Vec<Hit>, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Index>().search(&query, 8)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -288,7 +282,7 @@ fn handle_urls_later(app: &AppHandle, urls: Vec<String>) {
 
 fn note_link_for_file(app: &AppHandle, raw: &str) -> Option<String> {
     let path = url::Url::parse(raw).ok()?.to_file_path().ok()?.canonicalize().ok()?;
-    let note = app.state::<Store>().list().into_iter().find(|n| std::path::Path::new(&n.path).canonicalize().ok().as_deref() == Some(path.as_path()))?;
+    let note = app.state::<Store>().list().ok()?.into_iter().find(|n| std::path::Path::new(&n.path).canonicalize().ok().as_deref() == Some(path.as_path()))?;
     Some(format!("txt://note/{}", note.id))
 }
 
@@ -325,7 +319,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::hide(app, None)?,
             &PredefinedMenuItem::hide_others(app, None)?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, None)?,
+            &item("quit", "Quit txt", "CmdOrCtrl+Q")?,
         ],
     )?;
     let file = Submenu::with_items(
@@ -335,6 +329,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &[
             &item("new-window", "New Note", "CmdOrCtrl+N")?,
             &item("new-tab", "New Tab", "CmdOrCtrl+T")?,
+            &item("save", "Save", "CmdOrCtrl+S")?,
             &item("switch", "Open Note…", "CmdOrCtrl+P")?,
             &item("reopen-closed", "Reopen Closed Note", "CmdOrCtrl+Shift+T")?,
             &PredefinedMenuItem::separator(app)?,
@@ -404,7 +399,7 @@ pub fn run() {
         .manage(Store::new(notes_dir, support.clone()))
         .manage(Index::open(&support, embed::Config::load(&support)))
         .manage(closed::ClosedList::open(&support))
-        .menu(|app| menu(app))
+        .menu(menu)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(true) = event {
                 *LAST_FOCUSED.lock().unwrap() = window.label().to_string();
@@ -415,6 +410,7 @@ pub fn run() {
                 let _ = new_window(app, None, None);
             }
             id if id.starts_with("appearance-") => appearance::set(app, &id["appearance-".len()..]),
+            "quit" => update::close_then_exit(app.clone(), false),
             "check-updates" => {
                 tauri::async_runtime::spawn(update::check(app.clone(), true));
             }

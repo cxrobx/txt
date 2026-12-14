@@ -100,6 +100,7 @@ const RichText = forwardRef(function RichText({ body, visible, onChange, onOpenL
   useEffect(() => { editor?.commands.setMeta('txt-formatting', 'updatePosition'); }, [linkError, editor]);
   useImperativeHandle(ref, () => ({
     focus: (where = 'end') => editor?.commands.focus(where),
+    text: () => editor?.getText(),
     isEmpty: () => editor?.isEmpty ?? true,
   }), [editor]);
   const run = command => { command(editor.chain().focus()).run(); setMenu(null); };

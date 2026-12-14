@@ -76,22 +76,35 @@ fn ask_restart(app: &AppHandle, version: &str) {
         .buttons(MessageDialogButtons::OkCancelCustom("Restart".into(), "Later".into()))
         .show(move |restart| {
             if restart {
-                std::thread::spawn(move || restart_after_saving(handle));
+                close_then_exit(handle, true);
             }
         });
 }
 
-/// Closing a window runs its save-on-close handler; wait (up to 5 s) for all
-/// of them, then relaunch.
-fn restart_after_saving(app: AppHandle) {
-    for w in app.webview_windows().values() {
-        let _ = w.close();
+/// A webview can veto close, e.g. when a note has conflicting edits.
+/// Never force a quit or restart on timeout.
+pub fn close_then_exit(app: AppHandle, restart: bool) {
+    static CLOSING: AtomicBool = AtomicBool::new(false);
+    if CLOSING.swap(true, Ordering::SeqCst) {
+        return;
     }
-    for _ in 0..50 {
-        if app.webview_windows().is_empty() {
-            break;
+    std::thread::spawn(move || {
+        for window in app.webview_windows().values() {
+            let _ = window.close();
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    app.restart();
+        for _ in 0..50 {
+            if app.webview_windows().is_empty() {
+                if restart {
+                    app.restart();
+                }
+                app.exit(0);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        CLOSING.store(false, Ordering::SeqCst);
+        if restart && !app.webview_windows().is_empty() {
+            tell(&app, "Restart postponed", "Finish saving your notes, then choose Check for Updates to restart.");
+        }
+    });
 }

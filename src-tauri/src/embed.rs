@@ -173,7 +173,8 @@ impl Index {
         };
         let mut used = false;
         let mut error = None;
-        for (meta, body) in store.all() {
+        let Ok(docs) = store.all() else { return };
+        for (meta, body) in docs {
             let len = body.trim().chars().count();
             if recent.contains(&meta.id) || !titles::wants_title(&meta.title_source, len, titled.get(&meta.id).copied()) {
                 continue;
@@ -183,7 +184,7 @@ impl Index {
                 Ok(title) => {
                     // Refused if you edited or titled the note meanwhile; it's
                     // simply looked at again next batch.
-                    if store.set_auto_title(&meta.id, &title, meta.modified).is_ok() {
+                    if store.set_auto_title(&meta.id, &title, &meta.revision).is_ok() {
                         let _ = self.conn.lock().unwrap().execute(
                             "INSERT INTO titles (id, len) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET len = ?2",
                             params![meta.id, len as i64],
@@ -217,7 +218,7 @@ impl Index {
         // Titles first: the title is part of what gets embedded, so titling
         // afterwards would embed each newly titled note twice.
         self.retitle(store, &recent, on_title);
-        let docs = store.all();
+        let Ok(docs) = store.all() else { return };
         let known: HashMap<String, (String, String)> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare("SELECT id, hash, model FROM notes").unwrap();
@@ -301,13 +302,16 @@ impl Index {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
-        let q = self.embed(&[self.cfg.query(query)], Duration::from_secs(30)).map_err(|e| {
+        let q = self.embed(&[self.cfg.query(query)], Duration::from_secs(30)).inspect_err(|e| {
             let mut s = self.status.lock().unwrap();
             s.available = false;
             s.error = Some(e.clone());
-            e
         })?;
-        self.status.lock().unwrap().available = true;
+        {
+            let mut status = self.status.lock().unwrap();
+            status.available = true;
+            status.error = None;
+        }
         let q = &q[0];
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn

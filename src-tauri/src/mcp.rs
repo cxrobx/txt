@@ -85,38 +85,48 @@ fn line(meta: &NoteMeta, snippet: &str) -> String {
     s
 }
 
-/// Joins appended text onto a body with exactly one line break between them.
+/// Append without trimming any original bytes, including Markdown hard
+/// breaks and intentional blank lines. Match the file's newline convention.
 pub fn appended(body: &str, text: &str) -> String {
-    let body = body.trim_end_matches('\n');
-    if body.is_empty() {
-        format!("{}\n", text.trim_end())
-    } else {
-        format!("{body}\n{}\n", text.trim_end())
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut result = body.to_string();
+    if !body.is_empty() && !body.ends_with('\n') {
+        result.push_str(newline);
     }
+    result.push_str(&text.replace("\r\n", "\n").replace('\n', newline));
+    if !result.ends_with('\n') {
+        result.push_str(newline);
+    }
+    result
 }
 
-fn search_text(store: &Store, index: &Index, p: &SearchParams) -> String {
+fn search_text(store: &Store, index: &Index, p: &SearchParams) -> Result<String, String> {
     let limit = p.limit.unwrap_or(10).clamp(1, 50);
-    let notes = store.list();
-    let find = |id: &str| notes.iter().find(|n| n.id == id);
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for hit in store.keyword_search(&p.query, limit) {
-        if let Some(meta) = find(&hit.id) {
-            seen.insert(hit.id.clone());
-            out.push(line(meta, &hit.snippet));
-        }
+    for hit in store.keyword_search(&p.query, limit)? {
+        seen.insert(hit.note.id.clone());
+        out.push(line(&hit.note, &hit.snippet));
     }
-    let related = match index.search(&p.query, limit) {
-        Ok(hits) => hits.into_iter().filter(|h| !seen.contains(&h.id)).filter_map(|h| find(&h.id).map(|m| line(m, &h.snippet))).collect::<Vec<_>>(),
-        Err(_) => vec!["(meaning search is off: no embedding model running)".into()],
+    let related = if out.len() >= limit {
+        vec![]
+    } else {
+        match index.search(&p.query, limit) {
+            Ok(hits) => {
+                let notes = store.list()?;
+                hits.into_iter().filter(|h| !seen.contains(&h.id))
+                    .filter_map(|h| notes.iter().find(|n| n.id == h.id).map(|m| line(m, &h.snippet)))
+                    .take(limit - out.len()).collect::<Vec<_>>()
+            }
+            Err(_) => vec!["(meaning search is off: no embedding model running)".into()],
+        }
     };
     let mut text = if out.is_empty() { "No notes contain those words.".to_string() } else { out.join("\n") };
     if !related.is_empty() {
         text.push_str("\n\nRelated in meaning:\n");
         text.push_str(&related.join("\n"));
     }
-    text
+    Ok(text)
 }
 
 #[tool_router]
@@ -139,14 +149,14 @@ impl TxtMcp {
         let (store, index) = (self.store.clone(), self.index.clone());
         let text = tokio::task::spawn_blocking(move || search_text(&store, &index, &p))
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?.map_err(fail)?;
         ok(text)
     }
 
     #[tool(name = "list_notes", description = "The most recently edited notes, with titles and links.")]
     async fn list_notes(&self, Parameters(p): Parameters<ListParams>) -> Result<CallToolResult, McpError> {
         let limit = p.limit.unwrap_or(20).clamp(1, 200);
-        let notes = self.store.list();
+        let notes = self.store.list().map_err(fail)?;
         let total = notes.len();
         let lines: Vec<String> = notes.iter().take(limit).map(|m| line(m, "")).collect();
         ok(format!("{} of {total} notes:\n{}", lines.len(), lines.join("\n")))
@@ -160,8 +170,7 @@ impl TxtMcp {
 
     #[tool(name = "create_note", description = "Create a new Markdown note. Returns its txt:// link.")]
     async fn create_note(&self, Parameters(p): Parameters<CreateParams>) -> Result<CallToolResult, McpError> {
-        let doc = self.store.create(p.title).map_err(fail)?;
-        let meta = self.store.save(&doc.meta.id, &p.body, None, false, Some(doc.meta.modified)).map_err(fail)?;
+        let meta = self.store.create(p.title, &p.body, "md").map_err(fail)?.meta;
         ok(format!("Created {} — txt://note/{}\nFile: {}", meta.title, meta.id, meta.path))
     }
 
@@ -171,7 +180,7 @@ impl TxtMcp {
         let doc = self.store.read(&id).map_err(fail)?;
         // Refused if the note changes between the read and the write, so an
         // edit made in txt at that moment is never lost.
-        let meta = self.store.save(&id, &appended(&doc.body, &p.text), None, false, Some(doc.meta.modified)).map_err(fail)?;
+        let meta = self.store.save(&id, &appended(&doc.body, &p.text), None, &doc.meta.revision).map_err(fail)?;
         ok(format!("Added to {} — txt://note/{}", meta.title, meta.id))
     }
 
@@ -194,8 +203,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn append_adds_one_line_break() {
-        assert_eq!(appended("a\n\n", "b"), "a\nb\n");
+    fn append_preserves_existing_bytes() {
+        assert_eq!(appended("a\n\n", "b"), "a\n\nb\n");
+        assert_eq!(appended("a  ", "b"), "a  \nb\n");
+        assert_eq!(appended("a\r\n", "b\nc"), "a\r\nb\r\nc\r\n");
         assert_eq!(appended("", "b\n"), "b\n");
         assert_eq!(id_of(" txt://note/abc "), "abc");
     }

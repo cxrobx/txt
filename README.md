@@ -8,15 +8,17 @@ Source available under the [Business Source License 1.1](LICENSE): free for pers
 
 - **New window, instantly.** `txt` opens a new note; `txt groceries` opens one titled "groceries". The app stays running with no windows open, so the next one appears at once. A window you close without typing leaves no file behind.
 - **Tabs and a switcher.** ⌘T opens a new tab, ⌘P finds a note by title or text. In the switcher, ↩ opens a note in this tab, ⌘↩ in a new tab, ⌥↩ in a new window. ⌘1–9 jump between tabs, and ⌘W closes one. Tabs shrink to fit; hovering a cut-off title widens it, drag a tab to reorder, and the ⌄ button lists them all.
+- **Safer saves.** ⌘S saves immediately. If a write fails, the tab stays open so you can retry or save a copy. When another editor changes the note, choose **Save a copy** to keep both versions, **Keep mine** to overwrite that revision, or **Load theirs** to discard your local edits. A copy keeps the original file type.
+- **Faster lookup.** ⌘P ranks exact titles first, highlights matching words and waits for the current keyword search when you hit Return quickly. The footer shows a word count for the active note.
 - **Light or dark.** View → Appearance: follow macOS (the default), or always Light or always Dark.
 - **Recently closed.** With nothing typed, ⌘P lists the notes you closed lately, then the rest by last edit. ⌘⇧T reopens the last one closed, even after a restart.
 - **Markdown that renders as you type.** Headings, lists, checklists, quotes, code, tables and links. Select text for a formatting toolbar; ⌘K adds a link, and ⌘-click follows one. The editor comes from [Margin Notes](https://github.com/cxrobx/Margin).
 - **Plain files.** Notes live in `~/Documents/scratchpad` as `.md` files with a small front-matter block (`id`, `title`). Older `.txt` files open as plain text and are saved back exactly as typed, never converted to Markdown.
 - **Search by meaning (optional).** With a local embedding model running, ⌘P also lists notes *related* to what you typed, not just ones containing the words. See [Meaning search](#meaning-search).
-- **Titles that write themselves (optional).** A note you haven't titled gets a short title from a small local model, written once the note has some text and refreshed only if it roughly doubles. Your own titles are never replaced, and nothing leaves your Mac.
+- **Titles that write themselves (optional).** A note you haven't titled gets a short title from a small local model, written once the note has some text and refreshed only if it roughly doubles. Your own titles are never replaced, and the default model runs locally.
 - **Live reload.** An edit made outside txt (an agent through the MCP, another editor, a sync) shows up in open tabs within a second. A tab you're typing in keeps your text and asks before loading theirs.
 - **Open With.** Finder's Open With, or any app that hands txt a file in the notes folder, opens it as that note. txt never makes itself the default app for .txt or .md.
-- **Links that don't break.** `txt://note/<id>` opens a note (File → Copy Link to Note, ⇧⌘C). Renaming a note or its file doesn't break the link. `txt://new?name=…` opens a new named note.
+- **Links that don't break.** `txt://note/<id>` opens a note (File → Copy Link to Note, ⇧⌘C). Changing the title keeps the link. Markdown files with an embedded id also keep their link after a file rename. `txt://new?name=…` opens a new named note.
 
 ## Install
 
@@ -91,6 +93,7 @@ claude mcp add --scope user --transport http txt http://127.0.0.1:18703/mcp
 ## Develop
 
 ```sh
-(cd src-tauri && cargo test)                     # the note store
+npm test                                        # save queue and recent notes
+(cd src-tauri && cargo test --locked)           # native app, note store and MCP
 TXT_NOTES_DIR=/tmp/txt-notes TXT_SUPPORT_DIR=/tmp/txt-support npx tauri dev   # a scratch folder and index
 ```

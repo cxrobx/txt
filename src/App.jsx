@@ -7,15 +7,16 @@ import RichText from './editor/RichText.jsx';
 import { parseAppLink } from './editor/app-links.mjs';
 import Switcher from './Switcher.jsx';
 import TabBar from './TabBar.jsx';
+import { createSaver } from './saving.mjs';
 import { derivedTitle } from './titles.mjs';
 
 const appWindow = getCurrentWebviewWindow();
 const api = {
   list: () => invoke('list_notes'),
   read: id => invoke('read_note', { id }),
-  create: name => invoke('create_note', { name }),
-  save: (id, body, title, expectedModified) => invoke('save_note', { id, body, title, expectedModified }),
-  trash: id => invoke('trash_note', { id }),
+  create: (name, body, kind) => invoke('create_note', { name, body, kind }),
+  save: (id, body, title, expectedRevision) => invoke('save_note', { id, body, title, expectedRevision }),
+  trash: (id, expectedRevision) => invoke('trash_note', { id, expectedRevision }),
   openWindow: note => invoke('open_window', { note }),
   openExternal: target => invoke('open_external', { target }),
   copy: text => invoke('copy_text', { text }),
@@ -29,16 +30,16 @@ const api = {
   forgetClosed: id => invoke('forget_closed', { id }),
   setAppearance: choice => invoke('set_appearance', { choice }),
 };
-const SAVE_DELAY = 600;
+const wordSegments = new Intl.Segmenter(undefined, { granularity: 'word' });
 let nextKey = 1;
 
 function tabFromDoc(doc) {
-  return { key: nextKey++, id: doc.id, kind: doc.kind, title: doc.title, titleSource: doc.title_source, body: doc.body, savedBody: doc.body, modified: doc.modified, loadKey: 0, status: 'saved' };
+  return { key: nextKey++, id: doc.id, kind: doc.kind, title: doc.title, titleSource: doc.title_source, body: doc.body, savedBody: doc.body, savedTitle: doc.title, revision: doc.revision, modified: doc.modified, loadKey: 0, status: 'saved' };
 }
 function draftTab(name) {
   return { key: nextKey++, id: null, name: name || null, kind: 'md', title: name || '', titleSource: name ? 'manual' : 'derived', body: '', savedBody: '', modified: null, loadKey: 0, status: 'saved' };
 }
-const isBlankDraft = tab => tab && !tab.id && !tab.body.trim() && !tab.name;
+const isBlankDraft = tab => tab && !tab.id && !tab.body.trim() && !tab.name && !tab.title && tab.status === 'saved';
 export const tabLabel = tab => tab.titleSource === 'derived' ? derivedTitle(tab.body) : (tab.title || 'Untitled');
 
 // Shows where a click takes you: the moon in light mode, the sun in dark.
@@ -65,10 +66,10 @@ export default function App() {
   const [notes, setNotes] = useState([]);
   const [closed, setClosed] = useState([]);
   const [switcher, setSwitcher] = useState(false);
+  const switcherOpen = useRef(false); switcherOpen.current = switcher;
   const [toast, setToast] = useState(null);
-  const pending = useRef({});
-  const timers = useRef({});
-  const inflight = useRef({});
+  const closing = useRef(false);
+  const refreshId = useRef(0);
   const editors = useRef({});
   const titleInputs = useRef({});
   const deferredTitles = useRef({}); // auto titles that arrived while you were in the title field
@@ -77,60 +78,17 @@ export default function App() {
   const update = (key, patch) => setTabs(all => all.map(t => t.key === key ? { ...t, ...patch } : t));
   const tabByKey = key => tabsRef.current.find(t => t.key === key);
   const say = useCallback(message => { setToast(message); clearTimeout(say.timer); say.timer = setTimeout(() => setToast(null), 2600); }, []);
-  const refreshNotes = useCallback(() => api.list().then(setNotes).catch(() => {}), []);
+  const refreshNotes = useCallback(() => {
+    const request = ++refreshId.current;
+    return api.list().then(list => { if (request === refreshId.current) setNotes(list); }).catch(error => say(String(error)));
+  }, [say]);
   const refreshClosed = useCallback(() => api.closed().then(setClosed).catch(() => {}), []);
   // Closed notes are one list for the whole app (closed.rs); every window hears `closed-changed`.
-  const recordClosed = tabs => { const ids = tabs.map(t => t?.id).filter(Boolean); if (ids.length) api.recordClosed(ids).catch(() => {}); };
+  const recordClosed = tabs => { const ids = tabs.map(t => t?.id).filter(Boolean); if (ids.length) return api.recordClosed(ids).catch(() => {}); };
 
   // ── Saving ────────────────────────────────────────────────────────────────
-  // One pending write per tab; edits during a write queue behind it.
-  const flush = useCallback(async key => {
-    clearTimeout(timers.current[key]);
-    while (inflight.current[key]) await inflight.current[key];
-    const work = pending.current[key];
-    if (!work) return;
-    delete pending.current[key];
-    const run = (async () => {
-      const tab = tabByKey(key);
-      if (!tab) return;
-      let { id, modified } = tab;
-      try {
-        if (!id) {
-          // A window that's opened and closed again leaves no empty file.
-          if (!work.body.trim() && !work.title?.trim()) return;
-          const doc = await api.create(tab.name);
-          id = doc.id; modified = doc.modified;
-          update(key, { id, kind: doc.kind, modified, name: null });
-        }
-        let meta;
-        try {
-          meta = await api.save(id, work.body, work.title ?? null, work.force ? null : modified);
-        } catch (error) {
-          // An auto title rewrites only the front matter. If the text on disk is
-          // still the text this edit started from, nothing of yours is lost by
-          // saving over it, and a title you typed beats the model's.
-          const doc = String(error).startsWith('conflict') && await api.read(id).catch(() => null);
-          if (!doc || doc.body !== tab.savedBody) throw error;
-          meta = await api.save(id, work.body, work.title ?? null, doc.modified);
-        }
-        update(key, { modified: meta.modified, title: meta.title, titleSource: meta.title_source, savedBody: work.body, status: pending.current[key] ? 'dirty' : 'saved', error: null });
-      } catch (error) {
-        pending.current[key] ??= work;
-        update(key, String(error).startsWith('conflict') ? { status: 'conflict' } : { status: 'error', error: String(error) });
-      }
-    })();
-    inflight.current[key] = run;
-    try { await run; } finally { delete inflight.current[key]; }
-  }, []);
-  const queue = useCallback((key, patch) => {
-    const tab = tabByKey(key);
-    if (!tab) return;
-    pending.current[key] = { body: tab.body, ...pending.current[key], ...patch };
-    if (tab.status === 'conflict') return;
-    update(key, { status: 'dirty' });
-    clearTimeout(timers.current[key]);
-    timers.current[key] = setTimeout(() => flush(key), SAVE_DELAY);
-  }, [flush]);
+  const saver = useMemo(() => createSaver({ api, get: tabByKey, update }), []);
+  const { queue, flush } = saver;
   const flushAll = useCallback(() => Promise.all(tabsRef.current.map(t => flush(t.key))), [flush]);
 
   const onBody = useCallback((key, body) => { update(key, { body }); queue(key, { body }); }, [queue]);
@@ -148,49 +106,70 @@ export default function App() {
   };
 
   // ── Tabs ──────────────────────────────────────────────────────────────────
-  const activate = key => { setActiveKey(key); requestAnimationFrame(() => editors.current[key]?.focus?.('end')); };
+  const activate = (key, where = null) => {
+    activeRef.current = key;
+    setActiveKey(key);
+    requestAnimationFrame(() => { if (activeRef.current === key) editors.current[key]?.focus?.(where); });
+  };
+  const canLeave = keys => {
+    const failed = keys.find(key => tabByKey(key) && saver.hasEdits(key));
+    if (failed == null) return true;
+    activate(failed);
+    setSwitcher(false);
+    say('Note still open. Resolve the save issue first.');
+    return false;
+  };
   const newTab = useCallback((name = null) => {
     const tab = draftTab(name);
     setTabs(all => [...all, tab]);
-    activate(tab.key);
+    activate(tab.key, 'end');
   }, []);
   // `mode`: 'here' swaps the note shown in this tab, 'tab' opens a new tab,
   // 'window' a new window. A note already open in this window is just focused.
   const openNote = useCallback(async (id, mode = 'here') => {
-    if (mode === 'window') return api.openWindow(id);
+    if (mode === 'window') return api.openWindow(id).catch(error => say(String(error)));
     const open = tabsRef.current.find(t => t.id === id);
     if (open) return activate(open.key);
+    const origin = activeRef.current;
     let doc;
     try { doc = await api.read(id); } catch (error) { return say(String(error)); }
+    if (mode === 'here' && tabByKey(origin)) {
+      await flush(origin);
+      if (!canLeave([origin])) return;
+    }
+    const existing = tabsRef.current.find(t => t.id === id);
+    if (existing) return activate(existing.key);
     const tab = tabFromDoc(doc);
-    const current = tabByKey(activeRef.current);
+    const current = tabByKey(origin);
     api.forgetClosed(id).catch(() => {});
-    if (mode === 'here' && current) {
-      await flush(current.key);
-      recordClosed([tabByKey(current.key)]);
-      setTabs(all => all.map(t => t.key === current.key ? tab : t));
-    } else if (isBlankDraft(current)) {
-      setTabs(all => all.map(t => t.key === current.key ? tab : t));
+    if (current && activeRef.current === origin && (mode === 'here' || (isBlankDraft(current) && saver.clean(origin)))) {
+      recordClosed([current]);
+      setTabs(all => all.map(t => t.key === origin ? tab : t));
     } else {
       setTabs(all => [...all, tab]);
     }
-    activate(tab.key);
+    activate(tab.key, 'end');
   }, [flush, say]);
   const closeTab = useCallback(async (key, { record = true } = {}) => {
     await flush(key);
-    if (record) recordClosed([tabByKey(key)]);
+    if (!tabByKey(key) || !canLeave([key])) return;
     const all = tabsRef.current;
     const index = all.findIndex(t => t.key === key);
     const rest = all.filter(t => t.key !== key);
-    if (!rest.length) return appWindow.close();
+    if (record && !rest.length) return appWindow.close();
+    if (record) recordClosed([tabByKey(key)]);
+    if (!rest.length) { setTabs([]); return appWindow.close(); }
     setTabs(rest);
     if (activeRef.current === key) activate(rest[Math.min(index, rest.length - 1)].key);
   }, [flush]);
   const closeOthers = async () => {
     const keep = activeRef.current, others = tabsRef.current.filter(t => t.key !== keep);
     await Promise.all(others.map(t => flush(t.key)));
-    recordClosed(others);
-    setTabs(all => all.filter(t => t.key === keep));
+    const keys = others.map(t => t.key);
+    if (!tabByKey(keep) || !canLeave(keys)) return;
+    recordClosed(keys.map(tabByKey));
+    setTabs(all => all.filter(t => !keys.includes(t.key)));
+    if (keys.includes(activeRef.current)) activate(keep);
   };
   // Drag in the tab bar: `key` lands before or after the tab `by`.
   const moveTab = (key, by, after) => setTabs(all => {
@@ -215,19 +194,16 @@ export default function App() {
   const ensureSaved = async key => {
     await flush(key);
     const tab = tabByKey(key);
+    if (!canLeave([key]) || tab?.status === 'error') return null;
     if (!tab?.id) say('Type something first — an empty note isn’t saved.');
     return tab?.id ? tab : null;
   };
-  const resolveConflict = async (key, keepMine) => {
-    const tab = tabByKey(key);
-    if (keepMine) {
-      update(key, { status: 'dirty' });
-      pending.current[key] = { body: tab.body, ...pending.current[key], force: true };
-      return flush(key);
-    }
-    delete pending.current[key];
-    const doc = await api.read(tab.id);
-    update(key, { body: doc.body, savedBody: doc.body, title: doc.title, titleSource: doc.title_source, modified: doc.modified, loadKey: tab.loadKey + 1, status: 'saved' });
+  const recover = async (key, action) => {
+    try {
+      if (action === 'reload') await saver.reload(key);
+      else await flush(key, action);
+      if (action === 'copy' && saver.clean(key)) say('Saved as a separate note');
+    } catch (error) { say(String(error)); }
   };
 
   const openLink = useCallback(href => {
@@ -242,7 +218,6 @@ export default function App() {
     const params = new URLSearchParams(location.search);
     if (params.get('note')) openNote(params.get('note'), 'tab').then(() => { if (!tabsRef.current.length) newTab(); });
     else newTab(params.get('name'));
-    refreshNotes();
     refreshClosed();
   }, []);
 
@@ -254,49 +229,72 @@ export default function App() {
   const handlers = useRef({});
   handlers.current = {
     'new-tab': () => newTab(),
+    save: () => activeRef.current && flush(activeRef.current),
     switch: () => { refreshNotes(); refreshClosed(); setSwitcher(true); },
     'close-tab': () => activeRef.current && closeTab(activeRef.current),
     'close-window': () => appWindow.close(),
     'next-tab': () => cycle(1),
     'prev-tab': () => cycle(-1),
     'copy-link': async () => { const tab = await ensureSaved(activeRef.current); if (tab) { await api.copy(`txt://note/${tab.id}`); say('Link copied'); } },
-    reveal: async () => { const tab = await ensureSaved(activeRef.current); if (tab) api.reveal(tab.id); },
+    reveal: async () => { const tab = await ensureSaved(activeRef.current); if (tab) await api.reveal(tab.id); },
     trash: async () => {
-      const key = activeRef.current, tab = tabByKey(key);
-      if (!tab) return;
-      clearTimeout(timers.current[key]); delete pending.current[key];
-      if (tab.id) { try { await api.trash(tab.id); say('Moved to Trash'); } catch (error) { return say(String(error)); } }
+      const key = activeRef.current;
+      await flush(key);
+      const tab = tabByKey(key);
+      if (!tab || !canLeave([key]) || tab.status === 'error') return;
+      if (tab.id) {
+        try { await api.trash(tab.id, tab.revision); say('Moved to Trash'); }
+        catch (error) { return say(String(error)); }
+      }
+      // Edits made while Trash was pending must stay available for recovery.
+      if (!saver.clean(key)) return;
       closeTab(key, { record: false });
     },
     'reopen-closed': () => reopenClosed(),
   };
   useEffect(() => {
-    const offMenu = listen('menu', event => handlers.current[event.payload]?.(), { target: { kind: 'WebviewWindow', label: appWindow.label } });
+    const offMenu = listen('menu', event => Promise.resolve(handlers.current[event.payload]?.()).catch(error => say(String(error))), { target: { kind: 'WebviewWindow', label: appWindow.label } });
     const offChanged = listen('notes-changed', async ({ payload }) => {
-      refreshNotes();
+      if (switcherOpen.current) refreshNotes();
       if (payload.by === appWindow.label) return;
       // Only tabs with nothing unsaved: one you're typing in keeps your text,
       // and its next save gets the conflict banner instead.
-      const clean = t => t && t.status === 'saved' && !pending.current[t.key] && !inflight.current[t.key];
+      const clean = t => t && saver.clean(t.key);
       for (const tab of tabsRef.current.filter(t => t.id === payload.id && clean(t))) {
         try {
           const doc = await api.read(tab.id);
           const current = tabByKey(tab.key);
           // Checked again: you may have typed while the file was being read.
-          if (!clean(current) || doc.modified === current.modified) continue;
+          if (!clean(current) || current.revision !== tab.revision || doc.revision === current.revision) continue;
+          const version = { modified: doc.modified, revision: doc.revision, savedTitle: doc.title };
           // An auto title changes only the front matter: keep the editor (and
           // its caret and undo history) when the text is what's on screen.
           // Nor does it land in a title field you're in: it waits until you leave.
           if (doc.body === current.body) {
             const title = { title: doc.title, titleSource: doc.title_source };
-            if (document.activeElement === titleInputs.current[tab.key]) { deferredTitles.current[tab.key] = title; update(tab.key, { modified: doc.modified }); }
-            else update(tab.key, { ...title, modified: doc.modified });
-          } else update(tab.key, { body: doc.body, savedBody: doc.body, title: doc.title, titleSource: doc.title_source, modified: doc.modified, loadKey: current.loadKey + 1 });
-        } catch { update(tab.key, { status: 'error', error: 'This note was moved or deleted.' }); }
+            if (document.activeElement === titleInputs.current[tab.key]) { deferredTitles.current[tab.key] = title; update(tab.key, version); }
+            else update(tab.key, { ...title, ...version });
+          } else update(tab.key, { body: doc.body, savedBody: doc.body, title: doc.title, titleSource: doc.title_source, ...version, loadKey: current.loadKey + 1 });
+        } catch (error) {
+          if (tabByKey(tab.key) === tab && clean(tab)) update(tab.key, { status: 'error', error: String(error) });
+        }
       }
     });
     const offClosed = listen('closed-changed', refreshClosed);
-    const offClose = appWindow.onCloseRequested(async () => { await flushAll(); recordClosed(tabsRef.current); await api.flushEmbeddings().catch(() => {}); });
+    const offClose = appWindow.onCloseRequested(async event => {
+      if (closing.current) return event.preventDefault();
+      closing.current = true;
+      try {
+        await flushAll();
+        if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
+        await api.flushEmbeddings().catch(() => {});
+        if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
+        recordClosed(tabsRef.current);
+      } catch (error) {
+        event.preventDefault();
+        say(String(error));
+      } finally { closing.current = false; }
+    });
     const onKey = e => {
       if (e.metaKey && /^[1-9]$/.test(e.key)) {
         const all = tabsRef.current, target = e.key === '9' ? all.at(-1) : all[Number(e.key) - 1];
@@ -306,17 +304,29 @@ export default function App() {
     const onBlur = () => flushAll();
     window.addEventListener('keydown', onKey);
     window.addEventListener('blur', onBlur);
-    window.addEventListener('focus', refreshNotes);
+    const onFocus = () => { if (switcherOpen.current) refreshNotes(); };
+    window.addEventListener('focus', onFocus);
     return () => {
       offMenu.then(f => f()); offChanged.then(f => f()); offClosed.then(f => f()); offClose.then(f => f());
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('blur', onBlur);
-      window.removeEventListener('focus', refreshNotes);
+      window.removeEventListener('focus', onFocus);
     };
   }, [flushAll, refreshNotes, refreshClosed]);
 
   const openIds = useMemo(() => new Set(tabs.map(t => t.id).filter(Boolean)), [tabs]);
   const active = tabs.find(t => t.key === activeKey);
+  const [wordCount, setWordCount] = useState(null);
+  useEffect(() => {
+    if (!active) return;
+    const timer = setTimeout(() => {
+      const text = editors.current[active.key]?.text?.() ?? active.body;
+      let count = 0;
+      for (const part of wordSegments.segment(text)) if (part.isWordLike) count++;
+      setWordCount({ key: active.key, count });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [active?.key, active?.body]);
 
   return <div className="app-shell">
     <TabBar tabs={tabs} activeKey={activeKey} label={tabLabel} onActivate={activate} onClose={key => closeTab(key)} onNew={() => newTab()}
@@ -328,12 +338,14 @@ export default function App() {
 
     <main className="note-scroll">
       {tabs.map(tab => <article key={tab.key} className="note" hidden={tab.key !== activeKey}>
-        {tab.status === 'conflict' && <div className="banner" role="alert">
-          This note changed in another window or app.
-          <button onClick={() => resolveConflict(tab.key, false)}>Load theirs</button>
-          <button onClick={() => resolveConflict(tab.key, true)}>Keep mine</button>
+        {(tab.status === 'conflict' || tab.status === 'error') && <div className="banner" role="alert">
+          <span>{tab.status === 'conflict' ? 'This note changed elsewhere. Your edits are still here.' : tab.error}</span>
+          <button onClick={() => recover(tab.key, 'copy')}>Save a copy</button>
+          {tab.status === 'conflict' ? <>
+            {tab.conflictRevision && <button onClick={() => recover(tab.key, 'overwrite')}>Keep mine</button>}
+            <button onClick={() => recover(tab.key, 'reload')}>Load theirs</button>
+          </> : <button onClick={() => recover(tab.key, tab.id && !saver.hasEdits(tab.key) ? 'reload' : 'retry')}>Retry</button>}
         </div>}
-        {tab.status === 'error' && <div className="banner" role="alert">{tab.error}</div>}
         <input className="note-title" ref={el => { titleInputs.current[tab.key] = el; }} value={tab.titleSource === 'derived' ? '' : tab.title} placeholder="Title"
           aria-label="Title" spellCheck={false} onChange={e => onTitle(tab.key, e.target.value)} onBlur={() => onTitleBlur(tab.key)}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); editors.current[tab.key]?.focus('start'); } }} />
@@ -346,12 +358,13 @@ export default function App() {
 
     <footer className="status-bar">
       {active && <>
-        <span>{{ saved: active.id ? 'Saved' : 'New note', dirty: 'Edited', conflict: 'Not saved', error: 'Not saved' }[active.status]}</span>
+        <span role="status">{{ saved: active.id ? 'Saved' : 'New note', dirty: 'Edited', conflict: 'Not saved', error: 'Not saved' }[active.status]}</span>
+        {wordCount?.key === active.key && wordCount.count > 0 && <span>{wordCount.count.toLocaleString()} {wordCount.count === 1 ? 'word' : 'words'}</span>}
         <span>{active.kind === 'txt' ? 'Plain text' : 'Markdown'}</span>
       </>}
     </footer>
 
-    {switcher && <Switcher notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.('end')); }}
+    {switcher && <Switcher notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.(null)); }}
       onPick={(id, mode) => { setSwitcher(false); openNote(id, mode); }}
       onCreate={name => { setSwitcher(false); newTab(name); }} />}
     {toast && <div className="toast" role="status">{toast}</div>}
@@ -363,10 +376,23 @@ export default function App() {
 const PlainText = React.forwardRef(function PlainText({ body, onChange }, ref) {
   const area = useRef(null);
   const fit = () => { const el = area.current; if (el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; } };
-  useEffect(fit, []);
+  const ending = useRef(body.match(/\r\n|\r|\n/)?.[0] || '\n');
+  useEffect(() => {
+    const el = area.current;
+    let width = 0;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== width) {
+        width = el.clientWidth;
+        if (width) fit();
+      }
+    });
+    observer.observe(el);
+    fit();
+    return () => observer.disconnect();
+  }, []);
   React.useImperativeHandle(ref, () => ({
-    focus: where => { const el = area.current; el?.focus(); if (el && where === 'start') el.setSelectionRange(0, 0); else if (el) el.setSelectionRange(el.value.length, el.value.length); },
+    focus: where => { const el = area.current; el?.focus(); if (el && where === 'start') el.setSelectionRange(0, 0); else if (el && where === 'end') el.setSelectionRange(el.value.length, el.value.length); },
   }), []);
   return <textarea ref={area} className="plain-body" defaultValue={body} spellCheck aria-label="Note body" placeholder="Write something…"
-    onChange={e => { fit(); onChange(e.target.value); }} />;
+    onChange={e => { fit(); onChange(e.target.value.replaceAll('\n', ending.current)); }} />;
 });

@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("resolve") {
         let id = args.get(1).map(|s| s.trim_start_matches("txt://note/")).unwrap_or_default();
         let store = txt_lib::notes::Store::new(notes_dir, support);
-        match store.list().into_iter().find(|n| n.id == id) {
+        match store.read(id).ok().map(|doc| doc.meta) {
             Some(n) => println!("{}", serde_json::json!({ "id": n.id, "title": n.title, "path": n.path })),
             None => std::process::exit(2),
         }

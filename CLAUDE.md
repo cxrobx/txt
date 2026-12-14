@@ -10,7 +10,8 @@ Tauri 2 (Rust) + React + Tiptap. The editor is lifted from [Margin Notes](https:
 |---|---|
 | `src-tauri/src/notes.rs` | The file store: ids, titles, front matter, atomic writes, conflict check. Has the tests. |
 | `src-tauri/src/lib.rs` | Commands, windows, menu, `txt://` links, app lifecycle |
-| `src/App.jsx` | One window: tabs, saving, menu commands |
+| `src/App.jsx` | One window: tabs, close guards, menu commands |
+| `src/saving.mjs` | Per-tab save queue, conflict resolution and recovery copies. Covered by `tests/saving.test.mjs` |
 | `src-tauri/src/embed.rs` | Meaning search: the batch worker, `index.db`, per-model prefixes, the score cut-off |
 | `src-tauri/src/titles.rs` | Auto titles: when a note gets one, the prompt, cleaning the model's answer |
 | `src-tauri/src/mcp.rs` | The MCP tools; `src/bin/txt-mcp.rs` is its entry point (stdio, or `--http PORT` for one shared process), bundled as `Contents/MacOS/txt-mcp` |
@@ -75,11 +76,12 @@ launchctl print gui/$(id -u)/com.cx.mcp.txt >/dev/null 2>&1 && launchctl kicksta
 - **Menu commands use `emit_to(label)`, never `emit`.** `emit` reaches every window, so ⌘W closed a tab in every window.
 - **File commands are `async`.** Tauri runs plain commands on the main thread, and the first read of `~/Documents` waits for the macOS privacy prompt, which froze every window until it was answered.
 - **Two bundles registered for `txt://`.** LaunchServices learns about the build folder's `txt.app` too, and can route links there. Unregister it after every build (the `-u` line above).
-- **Live reload is a 1 s mtime poll** (`watch` in `lib.rs`), not FSEvents: ~150 `stat` calls, no reads, no extra crate. It emits `notes-changed` with `by: "disk"`. A window reloads only tabs with nothing pending or in flight, and checks that again after its read; a tab you're typing in keeps your text and gets the conflict banner at its next save.
-- **Two processes write `index.json`:** the app and `txt-mcp`. `Store::index()` re-reads the file whenever its mtime isn't the one this process last saw, so neither saves over the other's ids. Always lock through `index()`, never `self.index.lock()` directly. The test `two_processes_never_drop_each_others_index_entries` guards this.
+- **Live reload** polls file identity, timestamps and index.json once per second. The watcher compares revisions by note id. Only clean tabs reload. Recheck the revision and pending work after every async read.
+- **The app and txt-mcp share index.lock.** Store::index() holds the lock across lookup, revision check and atomic replacement. Use the locked helpers inside a transaction. Re-entering a public Store method can deadlock. The metadata cache only speeds up lookup. Always verify the target file and use its revision for writes.
+- **Tab close, replacement, Trash, Quit and updater restarts** must preserve unsaved work. A resolved flush can still have pending edits. Check hasEdits before removing any tab, including after asynchronous operations.
 - **`txt-mcp --http PORT` is one process for every session** (streamable HTTP at `127.0.0.1:PORT/mcp`, loopback only; rmcp answers a non-loopback `Host` with 403). Sessions share one `Store` and one `Index` through `TxtMcp::shared`, so a handler must never hold anything about its client. `search_notes` runs in `spawn_blocking` because its embedding call can wait 30 s. No orphan watchdog in either mode: under launchd the parent pid is 1.
 - `txt-mcp resolve <id>` prints `{id,title,path}` or exits 2; Margin's link chips call it. Keep its output stable.
-- **`txt-mcp` has no delete or replace tool, on purpose.** `append_note` saves with the `modified` it read, so a simultaneous edit in txt is refused rather than overwritten.
+- **`txt-mcp` has no delete or replace tool, on purpose.** `append_note` saves with the `revision` it read, so a simultaneous edit in txt is refused rather than overwritten.
 - **`scripts/build-mcp.sh` stages a placeholder first.** `txt-mcp` is in the app's own crate, and tauri-build won't compile that crate until `binaries/txt-mcp-<triple>` exists.
 - The installed `/Applications/txt.app/Contents/MacOS/txt-mcp` is a live MCP registration: reinstalling the app replaces it, and deleting the app breaks it.
 - Each rebuild is ad-hoc signed with a new signature, so macOS may ask about Documents again after a reinstall.

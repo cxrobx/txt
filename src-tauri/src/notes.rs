@@ -4,11 +4,15 @@
 //! title changes, which is what `txt://note/<id>` links rely on.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+use tempfile::NamedTempFile;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
@@ -17,7 +21,7 @@ struct Index {
     files: HashMap<String, Entry>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 struct Entry {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,6 +41,8 @@ pub struct NoteMeta {
     /// "derived" (the first line, until something better exists).
     pub title_source: String,
     pub modified: u64,
+    /// Content and title, independent of the display timestamp's resolution.
+    pub revision: String,
     pub preview: String,
 }
 
@@ -49,7 +55,8 @@ pub struct NoteDoc {
 
 #[derive(Serialize)]
 pub struct KeywordHit {
-    pub id: String,
+    #[serde(flatten)]
+    pub note: NoteMeta,
     /// The text around the first match, so you can see why it matched.
     pub snippet: String,
 }
@@ -57,26 +64,29 @@ pub struct KeywordHit {
 pub struct Store {
     pub dir: PathBuf,
     index_path: PathBuf,
-    index: Mutex<Loaded>,
+    cache: Mutex<HashMap<String, Cached>>,
 }
 
-/// The index as last read or written by this process. The app and `txt-mcp`
-/// both write `index.json`, so a copy whose file changed underneath it is
-/// re-read before use; otherwise one would save over the other's entries.
-struct Loaded {
+struct Cached {
+    stamp: Stamp,
+    entry: Option<Entry>,
+    meta: NoteMeta,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Stamp(u64, u64, i64, i64, i64, i64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = path.symlink_metadata().ok()?;
+    m.is_file().then(|| Stamp(m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+// Keep the *same* lock file across atomic replacements of index.json. Each
+// operation takes it once, including the read/check/write of a note. A separate
+// open file description per operation also serializes threads in one process.
+struct LockedIndex {
+    _lock: fs::File,
     index: Index,
-    stamp: u64,
-}
-impl std::ops::Deref for Loaded {
-    type Target = Index;
-    fn deref(&self) -> &Index {
-        &self.index
-    }
-}
-impl std::ops::DerefMut for Loaded {
-    fn deref_mut(&mut self) -> &mut Index {
-        &mut self.index
-    }
 }
 
 struct FrontMatter {
@@ -94,57 +104,76 @@ impl Store {
         let _ = fs::create_dir_all(&dir);
         let _ = fs::create_dir_all(&support);
         let index_path = support.join("index.json");
-        let loaded = Loaded { index: read_index(&index_path), stamp: mtime(&index_path) };
-        Store { dir, index_path, index: Mutex::new(loaded) }
+        Store { dir, index_path, cache: Mutex::default() }
     }
 
-    fn index(&self) -> MutexGuard<'_, Loaded> {
-        let mut loaded = self.index.lock().unwrap();
-        let stamp = mtime(&self.index_path);
-        if stamp != loaded.stamp {
-            *loaded = Loaded { index: read_index(&self.index_path), stamp };
-        }
-        loaded
+    fn index(&self) -> Result<LockedIndex, String> {
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(self.index_path.with_extension("lock")).map_err(|e| format!("Cannot open note lock: {e}"))?;
+        lock.lock().map_err(|e| format!("Cannot lock notes: {e}"))?;
+        let index = match fs::read(&self.index_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Cannot parse index.json: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Index::default(),
+            Err(e) => return Err(format!("Cannot read index.json: {e}")),
+        };
+        Ok(LockedIndex { _lock: lock, index })
     }
 
-    fn save_index(&self, loaded: &mut Loaded) {
-        if let Ok(json) = serde_json::to_string_pretty(&loaded.index) {
-            let _ = write_atomic(&self.index_path, &json);
-            loaded.stamp = mtime(&self.index_path);
-        }
+    fn save_index(&self, index: &Index) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(index).map_err(|e| e.to_string())?;
+        write_atomic(&self.index_path, &json).map_err(|e| format!("Cannot save index.json: {e}"))
     }
 
-    pub fn list(&self) -> Vec<NoteMeta> {
-        let mut out = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.dir) else { return out };
-        let mut index = self.index();
+    pub fn list(&self) -> Result<Vec<NoteMeta>, String> {
+        self.catalog(&mut self.index()?.index)
+    }
+
+    // A list or save should not read and hash the entire scratchpad. Keep
+    // metadata only, keyed by the file identity and its sidecar entry. Reads
+    // and writes always reopen the actual target and check its contents.
+    fn catalog(&self, index: &mut Index) -> Result<Vec<NoteMeta>, String> {
+        let stamps = self.stamps().map_err(|e| format!("Cannot read notes folder: {e}"))?;
+        let mut cache = self.cache.lock().unwrap();
+        cache.retain(|file, _| stamps.contains_key(file));
         let mut dirty = false;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(meta) = self.meta_for(&path, &mut index, &mut dirty).map(|(m, _)| m) {
+        let mut out = Vec::with_capacity(stamps.len());
+        for (file, stamp) in stamps {
+            if let Some(c) = cache.get(&file) {
+                if c.stamp == stamp && c.entry.as_ref() == index.files.get(&file) {
+                    out.push(c.meta.clone());
+                    continue;
+                }
+            }
+            if let Some((meta, _)) = self.meta_for(&self.dir.join(&file), index, &mut dirty) {
+                let entry = index.files.get(&file).cloned();
+                cache.insert(file, Cached { stamp, entry, meta: meta.clone() });
                 out.push(meta);
             }
         }
         if dirty {
-            self.save_index(&mut index);
+            self.save_index(index)?;
         }
-        out.sort_by(|a, b| b.modified.cmp(&a.modified));
-        out
+        out.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.file.cmp(&b.file)));
+        Ok(out)
     }
 
     /// Reads one file and works out its id and title. Returns the body with any
     /// front matter removed.
-    fn meta_for(&self, path: &Path, index: &mut Loaded, dirty: &mut bool) -> Option<(NoteMeta, String)> {
+    fn meta_for(&self, path: &Path, index: &mut Index, dirty: &mut bool) -> Option<(NoteMeta, String)> {
         let file = path.file_name()?.to_str()?.to_string();
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        if file.starts_with('.') || !KINDS.contains(&ext.as_str()) || !path.is_file() {
+        if file.starts_with('.') || !KINDS.contains(&ext.as_str()) || !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
         let raw = fs::read_to_string(path).ok()?;
         let modified = mtime(path);
-        let stem = path.file_stem()?.to_str()?.to_string();
-        let (fm, body) = if ext == "md" { split_front_matter(&raw) } else { (None, raw.as_str()) };
-        let entry = index.files.get(&file).cloned();
+        Some(Self::parse(path, index, dirty, &file, &ext, &raw, modified))
+    }
+
+    fn parse(path: &Path, index: &mut Index, dirty: &mut bool, file: &str, ext: &str, raw: &str, modified: u64) -> (NoteMeta, String) {
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let (fm, body) = if ext == "md" { split_front_matter(raw) } else { (None, raw) };
+        let entry = index.files.get(file).cloned();
 
         let id = fm
             .as_ref()
@@ -153,7 +182,7 @@ impl Store {
             .or_else(|| entry.as_ref().map(|e| e.id.clone()))
             .unwrap_or_else(|| {
                 let id = uuid::Uuid::new_v4().to_string();
-                index.files.insert(file.clone(), Entry { id: id.clone(), ..Default::default() });
+                index.files.insert(file.into(), Entry { id: id.clone(), ..Default::default() });
                 *dirty = true;
                 id
             });
@@ -173,181 +202,218 @@ impl Store {
         let preview = preview(body, title_source == "derived");
         let meta = NoteMeta {
             id,
-            file,
+            file: file.into(),
             path: path.to_string_lossy().into_owned(),
-            kind: ext,
+            kind: ext.into(),
+            revision: format!("{:x}", Sha256::new().chain_update(raw).chain_update([0]).chain_update(&title_source).chain_update([0]).chain_update(&title).finalize()),
             title,
             title_source,
             modified,
             // A derived title is the first line; don't repeat it underneath.
             preview,
         };
-        Some((meta, body.to_string()))
+        (meta, body.to_string())
     }
 
-    /// File name → modified time for every note file, without reading any.
-    pub fn stamps(&self) -> HashMap<String, u64> {
-        let Ok(entries) = fs::read_dir(&self.dir) else { return HashMap::new() };
-        entries
+    pub fn index_stamp(&self) -> Option<Stamp> {
+        stamp(&self.index_path)
+    }
+
+    /// File identities and timestamps without reading the note contents.
+    pub fn stamps(&self) -> std::io::Result<HashMap<String, Stamp>> {
+        Ok(fs::read_dir(&self.dir)?
             .flatten()
             .filter_map(|e| {
                 let path = e.path();
                 let file = path.file_name()?.to_str()?.to_string();
                 let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-                (!file.starts_with('.') && KINDS.contains(&ext.as_str())).then(|| (file, mtime(&path)))
+                if file.starts_with('.') || !KINDS.contains(&ext.as_str()) { return None; }
+                Some((file, stamp(&path)?))
             })
-            .collect()
+            .collect())
     }
 
     /// Every note with its body (front matter removed).
-    pub fn all(&self) -> Vec<(NoteMeta, String)> {
-        let mut index = self.index();
+    pub fn all(&self) -> Result<Vec<(NoteMeta, String)>, String> {
+        let mut locked = self.index()?;
+        let index = &mut locked.index;
         let mut dirty = false;
-        let Ok(entries) = fs::read_dir(&self.dir) else { return vec![] };
-        let mut out: Vec<_> = entries.flatten().filter_map(|e| self.meta_for(&e.path(), &mut index, &mut dirty)).collect();
+        let entries = fs::read_dir(&self.dir).map_err(|e| format!("Cannot read notes folder: {e}"))?;
+        let mut out: Vec<_> = entries.flatten().filter_map(|e| self.meta_for(&e.path(), index, &mut dirty)).collect();
         if dirty {
-            self.save_index(&mut index);
+            self.save_index(index)?;
         }
         out.sort_by(|a, b| b.0.modified.cmp(&a.0.modified));
-        out
+        Ok(out)
     }
 
     /// Full-text keyword search: every word must appear in the title or body.
-    /// Title hits rank first, then the most recently edited.
-    pub fn keyword_search(&self, query: &str, limit: usize) -> Vec<KeywordHit> {
-        let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+    /// Exact title, title prefix, then number of title hits and recency.
+    pub fn keyword_search(&self, query: &str, limit: usize) -> Result<Vec<KeywordHit>, String> {
+        let query = query.trim().to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
         if words.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
         let mut hits: Vec<(usize, u64, KeywordHit)> = self
-            .all()
+            .all()?
             .into_iter()
             .filter_map(|(meta, body)| {
                 let title = meta.title.to_lowercase();
                 let text = body.to_lowercase();
-                if !words.iter().all(|w| title.contains(w.as_str()) || text.contains(w.as_str()) || meta.file.to_lowercase().contains(w.as_str())) {
+                let file = meta.file.to_lowercase();
+                if !words.iter().all(|&w| title.contains(w) || text.contains(w) || file.contains(w)) {
                     return None;
                 }
-                let score = words.iter().filter(|w| title.contains(w.as_str())).count();
-                let snippet = words.iter().find_map(|w| text.find(w.as_str())).map(|at| around(&body, at)).unwrap_or_default();
-                Some((score, meta.modified, KeywordHit { id: meta.id, snippet }))
+                let score = if title == query { words.len() + 2 }
+                    else if title.starts_with(&query) { words.len() + 1 }
+                    else { words.iter().filter(|&&w| title.contains(w)).count() };
+                let snippet = words.iter().filter_map(|&w| text.find(w)).min().map(|at| around(&body, at)).unwrap_or_default();
+                Some((score, meta.modified, KeywordHit { note: meta, snippet }))
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        hits.into_iter().take(limit).map(|h| h.2).collect()
+        Ok(hits.into_iter().take(limit).map(|h| h.2).collect())
     }
 
-    fn find(&self, id: &str) -> Result<PathBuf, String> {
-        self.list()
-            .into_iter()
-            .find(|n| n.id == id)
-            .map(|n| PathBuf::from(n.path))
-            .ok_or_else(|| format!("No note with id {id}"))
-    }
-
-    pub fn read(&self, id: &str) -> Result<NoteDoc, String> {
-        let path = self.find(id)?;
-        let mut index = self.index();
+    fn find(&self, index: &mut Index, id: &str) -> Result<NoteDoc, String> {
+        let mut matches = self.catalog(index)?.into_iter().filter(|m| m.id == id);
+        let target = matches.next().ok_or_else(|| format!("No readable note with id {id}"))?;
+        if matches.next().is_some() {
+            return Err(format!("Multiple files have note id {id}. Resolve the duplicate before editing."));
+        }
         let mut dirty = false;
-        let (meta, body) = self.meta_for(&path, &mut index, &mut dirty).ok_or("Unreadable note")?;
-        if dirty {
-            self.save_index(&mut index);
+        let (meta, body) = self.meta_for(Path::new(&target.path), index, &mut dirty).ok_or("Cannot read note")?;
+        if meta.id != id || dirty {
+            return Err("The file was replaced. Please reopen the note.".into());
         }
         Ok(NoteDoc { meta, body })
     }
 
-    /// `title`: None keeps the current title, Some("") goes back to a derived
-    /// one, anything else is a manual title. `auto` marks a model-written title.
-    pub fn save(&self, id: &str, body: &str, title: Option<String>, auto: bool, expected_modified: Option<u64>) -> Result<NoteMeta, String> {
-        let path = self.find(id)?;
-        if let Some(expected) = expected_modified {
-            if mtime(&path) != expected {
-                return Err("conflict: the file changed on disk since it was opened".into());
-            }
+    pub fn read(&self, id: &str) -> Result<NoteDoc, String> {
+        self.find(&mut self.index()?.index, id)
+    }
+
+    /// None keeps the current title. An empty title clears it.
+    pub fn save(&self, id: &str, body: &str, title: Option<String>, expected: &str) -> Result<NoteMeta, String> {
+        self.write(id, Some(body), title, expected)
+    }
+
+    pub fn set_auto_title(&self, id: &str, title: &str, expected: &str) -> Result<NoteMeta, String> {
+        self.write(id, None, Some(title.into()), expected)
+    }
+
+    fn write(&self, id: &str, body: Option<&str>, title: Option<String>, expected: &str) -> Result<NoteMeta, String> {
+        let mut locked = self.index()?;
+        let index = &mut locked.index;
+        let doc = self.find(index, id)?;
+        let meta = doc.meta;
+        if meta.revision != expected {
+            return Err("conflict: the note changed on disk since it was opened".into());
         }
-        let file = path.file_name().unwrap().to_string_lossy().into_owned();
-        let is_md = path.extension().map(|e| e == "md").unwrap_or(false);
-        if is_md {
-            let raw = fs::read_to_string(&path).unwrap_or_default();
+        let auto = body.is_none();
+        if auto && meta.title_source == "manual" {
+            return Err("the note has a title of its own".into());
+        }
+        let path = Path::new(&meta.path);
+        let body = body.unwrap_or(&doc.body);
+        let title = title.map(|t| t.trim().to_string());
+        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let parse = |index: &mut Index, text: &str| Self::parse(path, index, &mut false, &meta.file, &meta.kind, text, mtime(path)).0;
+        if parse(index, &raw).revision != expected {
+            return Err("conflict: the file changed during save".into());
+        }
+        let mut title_changed = false;
+        let contents = if meta.kind == "md" {
             let (fm, _) = split_front_matter(&raw);
             let mut fm = fm.unwrap_or(FrontMatter { id: None, title: None, auto_title: false, other: vec![] });
             fm.id = Some(id.to_string());
             if let Some(t) = title {
-                let t = t.trim().to_string();
                 fm.auto_title = auto && !t.is_empty();
-                fm.title = if t.is_empty() { None } else { Some(t) };
+                fm.title = (!t.is_empty()).then_some(t);
             }
-            write_atomic(&path, &join_front_matter(&fm, body)).map_err(|e| e.to_string())?;
+            join_front_matter(&fm, body)
         } else {
-            write_atomic(&path, body).map_err(|e| e.to_string())?;
             if let Some(t) = title {
-                let mut index = self.index();
-                let entry = index.files.entry(file).or_insert_with(|| Entry { id: id.to_string(), ..Default::default() });
-                let t = t.trim().to_string();
-                entry.title_source = if t.is_empty() { None } else { Some(if auto { "auto" } else { "manual" }.into()) };
-                entry.title = if t.is_empty() { None } else { Some(t) };
-                self.save_index(&mut index);
+                let entry = index.files.entry(meta.file.clone()).or_insert_with(|| Entry { id: id.to_string(), ..Default::default() });
+                entry.title_source = (!t.is_empty()).then(|| if auto { "auto".into() } else { "manual".into() });
+                entry.title = (!t.is_empty()).then_some(t);
+                title_changed = true;
             }
+            body.to_string()
+        };
+        let replacement = (contents != raw).then(|| staged(path, &contents)).transpose().map_err(|e| e.to_string())?;
+        if title_changed {
+            if fs::read(path).map_err(|e| e.to_string())? != raw.as_bytes() {
+                return Err("conflict: the file changed during save".into());
+            }
+            self.save_index(index)?;
         }
-        Ok(self.read(id)?.meta)
+        if let Some(tmp) = replacement {
+            // Other editors do not participate in our lock.
+            if fs::read(path).map_err(|e| e.to_string())? != raw.as_bytes() {
+                return Err("conflict: the file changed during save".into());
+            }
+            tmp.persist(path).map_err(|e| e.to_string())?;
+        }
+        // Return the revision we actually wrote, even if another editor
+        // immediately replaces this file.
+        Ok(parse(index, &contents))
     }
 
-    /// Sets a model-written title without touching the note's text. Refused if
-    /// the file changed since `expected_modified`, or if you've since given the
-    /// note a title of your own.
-    pub fn set_auto_title(&self, id: &str, title: &str, expected_modified: u64) -> Result<NoteMeta, String> {
-        let doc = self.read(id)?;
-        if doc.meta.modified != expected_modified {
-            return Err("conflict: the note changed while it was being titled".into());
+    /// Publish the first body and title together. Recovery copies retain the
+    /// original format, including plain text without front matter.
+    pub fn create(&self, name: Option<String>, body: &str, kind: &str) -> Result<NoteDoc, String> {
+        if !KINDS.contains(&kind) {
+            return Err("Unsupported note type".into());
         }
-        if doc.meta.title_source == "manual" {
-            return Err("the note has a title of its own".into());
-        }
-        if doc.meta.kind == "md" {
-            return self.save(id, &doc.body, Some(title.to_string()), true, Some(expected_modified));
-        }
-        {
-            let mut index = self.index();
-            let entry = index.files.entry(doc.meta.file.clone()).or_insert_with(|| Entry { id: id.to_string(), ..Default::default() });
-            entry.title = Some(title.to_string());
-            entry.title_source = Some("auto".into());
-            self.save_index(&mut index);
-        }
-        Ok(self.read(id)?.meta)
-    }
-
-    pub fn create(&self, name: Option<String>) -> Result<NoteDoc, String> {
+        let mut locked = self.index()?;
         let id = uuid::Uuid::new_v4().to_string();
         let title = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let stem = title.as_deref().map(sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Untitled-{}", id.to_uppercase()));
-        let mut path = self.dir.join(format!("{stem}.md"));
-        let mut n = 2;
-        while path.exists() {
-            path = self.dir.join(format!("{stem} {n}.md"));
-            n += 1;
-        }
         let fm = FrontMatter { id: Some(id.clone()), title, auto_title: false, other: vec![] };
-        write_atomic(&path, &join_front_matter(&fm, "")).map_err(|e| e.to_string())?;
-        self.read(&id)
+        let contents = if kind == "md" { join_front_matter(&fm, body) } else { body.to_string() };
+        for n in 1.. {
+            let file = if n == 1 { format!("{stem}.{kind}") } else { format!("{stem} {n}.{kind}") };
+            let path = self.dir.join(&file);
+            if path.symlink_metadata().is_ok() || (kind == "txt" && locked.index.files.contains_key(&file)) {
+                continue;
+            }
+            let tmp = staged(&path, &contents).map_err(|e| e.to_string())?;
+            if kind == "txt" {
+                locked.index.files.insert(file.clone(), Entry { id: id.clone(), title: fm.title.clone(), title_source: None });
+                self.save_index(&locked.index)?;
+            }
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => {
+                    let (meta, body) = Self::parse(&path, &mut locked.index, &mut false, &file, kind, &contents, mtime(&path));
+                    return Ok(NoteDoc { meta, body });
+                }
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        unreachable!()
     }
 
     /// Moves the file to the macOS Trash, where Finder can put it back.
-    pub fn trash(&self, id: &str) -> Result<(), String> {
-        let path = self.find(id)?;
+    pub fn trash(&self, id: &str, expected: &str) -> Result<(), String> {
+        let mut locked = self.index()?;
+        let doc = self.find(&mut locked.index, id)?;
+        if doc.meta.revision != expected {
+            return Err("conflict: the file changed before it could be moved to Trash".into());
+        }
+        let path = PathBuf::from(doc.meta.path);
         let trash = dirs::home_dir().ok_or("No home folder")?.join(".Trash");
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let mut dest = trash.join(&name);
         let mut n = 2;
-        while dest.exists() {
+        while dest.symlink_metadata().is_ok() {
             dest = trash.join(format!("{n} {name}"));
             n += 1;
         }
         fs::rename(&path, &dest).map_err(|e| e.to_string())
     }
-}
-
-fn read_index(path: &Path) -> Index {
-    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn mtime(path: &Path) -> u64 {
@@ -359,10 +425,19 @@ fn mtime(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn staged(path: &Path, contents: &str) -> std::io::Result<NamedTempFile> {
+    let mut tmp = NamedTempFile::new_in(path.parent().unwrap())?;
+    if let Ok(meta) = path.metadata() {
+        tmp.as_file().set_permissions(meta.permissions())?;
+    }
+    tmp.write_all(contents.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
 fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    let tmp = path.with_file_name(format!(".{}.tmp", path.file_name().unwrap().to_string_lossy()));
-    fs::write(&tmp, contents)?;
-    fs::rename(&tmp, path)
+    staged(path, contents)?.persist(path)?;
+    Ok(())
 }
 
 /// The id inside TextEdit-era names like `Untitled-01C8BB7D-….txt`.
@@ -379,6 +454,10 @@ fn sanitize(name: &str) -> String {
         .trim_start_matches('.')
         .chars()
         .take(120)
+        .scan(0, |bytes, c| {
+            *bytes += c.len_utf8();
+            (*bytes <= 225).then_some(c)
+        })
         .collect()
 }
 
@@ -424,12 +503,16 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn split_front_matter(raw: &str) -> (Option<FrontMatter>, &str) {
-    let Some(rest) = raw.strip_prefix("---\n") else { return (None, raw) };
-    let Some(end) = rest.find("\n---") else { return (None, raw) };
+    let Some(rest) = raw.strip_prefix("---\n").or_else(|| raw.strip_prefix("---\r\n")) else { return (None, raw) };
+    let mut end = 0;
+    let Some(delimiter) = rest.split_inclusive('\n').find(|line| {
+        if line.trim_end() == "---" { return true; }
+        end += line.len();
+        false
+    }) else { return (None, raw) };
     let block = &rest[..end];
-    let after = &rest[end + 4..];
-    let body = after.strip_prefix('\n').unwrap_or(after);
-    let body = body.strip_prefix('\n').unwrap_or(body);
+    let after = &rest[end + delimiter.len()..];
+    let body = after.strip_prefix('\n').or_else(|| after.strip_prefix("\r\n")).unwrap_or(after);
     let mut fm = FrontMatter { id: None, title: None, auto_title: false, other: vec![] };
     for line in block.lines() {
         match line.split_once(':') {
@@ -475,6 +558,7 @@ fn unquote(v: &str) -> String {
 /// plain value would be misread.
 fn quote(v: &str) -> String {
     let plain = !v.is_empty()
+        && !v.contains(char::is_control)
         && !v.contains(": ")
         && !v.contains(" #")
         && !v.starts_with(|c: char| "!&*-?[]{}|>@`\"'%,#".contains(c) || c.is_whitespace())
@@ -502,7 +586,7 @@ mod tests {
         let note = s.read(id).unwrap();
         assert_eq!(note.meta.kind, "txt");
         assert_eq!(note.meta.title, "call *mom* back");
-        s.save(id, "call *mom* back\n# not a heading\nmore", Some("Mom".into()), false, None).unwrap();
+        s.save(id, "call *mom* back\n# not a heading\nmore", Some("Mom".into()), &note.meta.revision).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "call *mom* back\n# not a heading\nmore");
         assert_eq!(s.read(id).unwrap().meta.title, "Mom");
         fs::remove_dir_all(root).unwrap();
@@ -512,8 +596,8 @@ mod tests {
     fn named_txt_gets_a_stable_id_and_its_name_as_title() {
         let (s, root) = store();
         fs::write(s.dir.join("groceries.txt"), "eggs").unwrap();
-        let first = s.list();
-        let again = s.list();
+        let first = s.list().unwrap();
+        let again = s.list().unwrap();
         assert_eq!(first[0].id, again[0].id);
         assert_eq!(first[0].title, "groceries");
         assert_eq!(first[0].title_source, "manual");
@@ -523,29 +607,29 @@ mod tests {
     #[test]
     fn md_round_trips_front_matter_and_unknown_keys() {
         let (s, root) = store();
-        let doc = s.create(Some("Plan: Q4".into())).unwrap();
+        let doc = s.create(Some("Plan: Q4".into()), "", "md").unwrap();
         assert_eq!(doc.meta.title, "Plan: Q4");
         assert_eq!(doc.body, "");
         let path = PathBuf::from(&doc.meta.path);
         let raw = fs::read_to_string(&path).unwrap().replace("---\n\n", "tags: [a]\n---\n\n");
         fs::write(&path, raw).unwrap();
-        s.save(&doc.meta.id, "# Hello\n\nworld", None, false, None).unwrap();
+        s.save(&doc.meta.id, "# Hello\n\nworld", None, &s.read(&doc.meta.id).unwrap().meta.revision).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("title: \"Plan: Q4\"") && raw.contains("tags: [a]"), "{raw}");
         let read = s.read(&doc.meta.id).unwrap();
         assert_eq!(read.body, "# Hello\n\nworld");
-        s.save(&doc.meta.id, "# Hello", Some("Auto one".into()), true, None).unwrap();
+        s.save(&doc.meta.id, "# Hello", Some("New title".into()), &read.meta.revision).unwrap();
         let meta = s.read(&doc.meta.id).unwrap().meta;
-        assert_eq!((meta.title.as_str(), meta.title_source.as_str()), ("Auto one", "auto"));
+        assert_eq!((meta.title.as_str(), meta.title_source.as_str()), ("New title", "manual"));
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn untitled_md_derives_title_from_first_line() {
         let (s, root) = store();
-        let doc = s.create(None).unwrap();
+        let doc = s.create(None, "", "md").unwrap();
         assert_eq!(doc.meta.title, "Untitled");
-        let meta = s.save(&doc.meta.id, "- [ ] **buy** milk\nand bread", None, false, None).unwrap();
+        let meta = s.save(&doc.meta.id, "- [ ] **buy** milk\nand bread", None, &doc.meta.revision).unwrap();
         assert_eq!((meta.title.as_str(), meta.title_source.as_str()), ("buy milk", "derived"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -555,11 +639,11 @@ mod tests {
         let (s, root) = store();
         fs::write(s.dir.join("a.txt"), format!("first line\n{}\nthe Zebra crossing", "filler ".repeat(100))).unwrap();
         fs::write(s.dir.join("zebra notes.txt"), "nothing").unwrap();
-        let hits = s.keyword_search("zebra", 10);
+        let hits = s.keyword_search("zebra", 10).unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!(s.read(&hits[0].id).unwrap().meta.title, "zebra notes", "title hits rank first");
+        assert_eq!(s.read(&hits[0].note.id).unwrap().meta.title, "zebra notes", "title hits rank first");
         assert!(hits[1].snippet.contains("Zebra crossing"), "{}", hits[1].snippet);
-        assert!(s.keyword_search("zebra missing", 10).is_empty());
+        assert!(s.keyword_search("zebra missing", 10).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -570,25 +654,23 @@ mod tests {
         fs::write(&path, "  raw *text*\n").unwrap();
         let id = "01c8bb7d-6901-474b-9fc6-de05756b13ae";
         let before = s.read(id).unwrap().meta;
-        let meta = s.set_auto_title(id, "Raw Text Note", before.modified).unwrap();
+        let meta = s.set_auto_title(id, "Raw Text Note", &before.revision).unwrap();
         assert_eq!((meta.title.as_str(), meta.title_source.as_str()), ("Raw Text Note", "auto"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "  raw *text*\n");
-        assert!(s.set_auto_title(id, "x", before.modified + 1).unwrap_err().starts_with("conflict"));
+        assert!(s.set_auto_title(id, "x", "stale").unwrap_err().starts_with("conflict"));
 
-        let doc = s.create(Some("Mine".into())).unwrap();
-        assert!(s.set_auto_title(&doc.meta.id, "Theirs", doc.meta.modified).is_err());
-        let md = s.create(None).unwrap();
-        let saved = s.save(&md.meta.id, "# body\n\ntext", None, false, None).unwrap();
-        // `modified` is mtime in ms: in the same ms the auto title wouldn't change it.
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let meta = s.set_auto_title(&md.meta.id, "Body Text", saved.modified).unwrap();
+        let doc = s.create(Some("Mine".into()), "", "md").unwrap();
+        assert!(s.set_auto_title(&doc.meta.id, "Theirs", &doc.meta.revision).is_err());
+        let md = s.create(None, "", "md").unwrap();
+        let saved = s.save(&md.meta.id, "# body\n\ntext", None, &md.meta.revision).unwrap();
+        let meta = s.set_auto_title(&md.meta.id, "Body Text", &saved.revision).unwrap();
         assert_eq!(meta.title_source, "auto");
         assert_eq!(s.read(&md.meta.id).unwrap().body, "# body\n\ntext");
         // A title typed against the pre-title file conflicts; App.jsx sees the
         // text is unchanged and saves again, and the typed title wins.
-        assert!(s.save(&md.meta.id, "# body\n\ntext", Some("Mine".into()), false, Some(saved.modified)).is_err());
-        let now = s.read(&md.meta.id).unwrap().meta.modified;
-        let meta = s.save(&md.meta.id, "# body\n\ntext", Some("Mine".into()), false, Some(now)).unwrap();
+        assert!(s.save(&md.meta.id, "# body\n\ntext", Some("Mine".into()), &saved.revision).is_err());
+        let now = s.read(&md.meta.id).unwrap().meta.revision;
+        let meta = s.save(&md.meta.id, "# body\n\ntext", Some("Mine".into()), &now).unwrap();
         assert_eq!((meta.title.as_str(), meta.title_source.as_str()), ("Mine", "manual"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -598,14 +680,12 @@ mod tests {
         let (a, root) = store();
         let b = Store::new(a.dir.clone(), root.join("support"));
         fs::write(a.dir.join("one.txt"), "first").unwrap();
-        let one = a.list()[0].id.clone();
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let one = a.list().unwrap()[0].id.clone();
         fs::write(a.dir.join("two.txt"), "second").unwrap();
-        let ids: Vec<String> = b.list().into_iter().map(|n| n.id).collect();
+        let ids: Vec<String> = b.list().unwrap().into_iter().map(|n| n.id).collect();
         assert!(ids.contains(&one), "b re-read a's entry instead of minting a new id");
-        std::thread::sleep(std::time::Duration::from_millis(5));
         let two = ids.into_iter().find(|i| *i != one).unwrap();
-        b.save(&two, "second", Some("Two".into()), false, None).unwrap();
+        b.save(&two, "second", Some("Two".into()), &b.read(&two).unwrap().meta.revision).unwrap();
         assert_eq!(a.read(&two).unwrap().meta.title, "Two");
         assert_eq!(a.read(&one).unwrap().meta.id, one);
         fs::remove_dir_all(root).unwrap();
@@ -617,15 +697,116 @@ mod tests {
         fs::write(s.dir.join("a.txt"), "x").unwrap();
         fs::write(s.dir.join(".a.txt.tmp"), "x").unwrap();
         fs::write(s.dir.join("pic.png"), "x").unwrap();
-        assert_eq!(s.stamps().keys().collect::<Vec<_>>(), vec!["a.txt"]);
+        assert_eq!(s.stamps().unwrap().keys().collect::<Vec<_>>(), vec!["a.txt"]);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn stale_save_is_refused() {
         let (s, root) = store();
-        let doc = s.create(None).unwrap();
-        assert!(s.save(&doc.meta.id, "x", None, false, Some(1)).unwrap_err().starts_with("conflict"));
+        let doc = s.create(None, "", "md").unwrap();
+        assert!(s.save(&doc.meta.id, "x", None, "stale").unwrap_err().starts_with("conflict"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_cannot_both_commit_the_same_revision() {
+        use std::sync::{Arc, Barrier};
+        let (s, root) = store();
+        let note = s.create(None, "base", "md").unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let writers: Vec<_> = (0..8).map(|i| {
+            let store = Store::new(s.dir.clone(), root.join("support"));
+            let before = note.meta.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.save(&before.id, &format!("writer {i}"), None, &before.revision)
+            })
+        }).collect();
+        let results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results.iter().filter_map(|r| r.as_ref().err()).all(|e| e.starts_with("conflict")));
+        let winner = results.into_iter().flatten().next().unwrap();
+        assert_eq!(s.read(&note.meta.id).unwrap().meta.revision, winner.revision);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_creates_have_distinct_paths_and_persist_the_first_body() {
+        let (s, root) = store();
+        let writers: Vec<_> = (0..5).map(|i| {
+            let store = Store::new(s.dir.clone(), root.join("support"));
+            std::thread::spawn(move || store.create(Some("Meeting".into()), &format!("draft {i}"), "md").unwrap())
+        }).collect();
+        for w in writers {
+            let doc = w.join().unwrap();
+            assert_eq!(s.read(&doc.meta.id).unwrap().body, doc.body);
+        }
+        assert_eq!(s.list().unwrap().len(), 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_timestamp_and_size_do_not_bypass_conflicts() {
+        let (s, root) = store();
+        let doc = s.create(Some("Test".into()), "first", "txt").unwrap();
+        let file = fs::File::options().write(true).open(&doc.meta.path).unwrap();
+        let time = file.metadata().unwrap().modified().unwrap();
+        fs::write(&doc.meta.path, "other").unwrap();
+        file.set_modified(time).unwrap();
+        assert_eq!(mtime(Path::new(&doc.meta.path)), doc.meta.modified);
+        assert!(s.save(&doc.meta.id, "mine", None, &doc.meta.revision).unwrap_err().starts_with("conflict"));
+        assert_eq!(fs::read_to_string(&doc.meta.path).unwrap(), "other");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_index_is_not_overwritten_or_reported_as_a_success() {
+        let (s, root) = store();
+        fs::write(s.dir.join("file.txt"), "unchanged").unwrap();
+        fs::write(&s.index_path, "bad json").unwrap();
+        assert!(s.list().unwrap_err().contains("index.json"));
+        assert_eq!(fs::read_to_string(&s.index_path).unwrap(), "bad json");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preserves_uppercase_markdown_and_crlf_metadata() {
+        let (s, root) = store();
+        let path = s.dir.join("note.MD");
+        fs::write(&path, "---\r\nid: sample\r\ntags: [a]\r\n---\r\n\r\nSome text").unwrap();
+        let doc = s.read("sample").unwrap();
+        assert_eq!(doc.body, "Some text");
+        s.save("sample", "new", Some("multi\nline".into()), &doc.meta.revision).unwrap();
+        assert_eq!(s.read("sample").unwrap().body, "new");
+        assert!(fs::read_to_string(&path).unwrap().contains("tags: [a]"));
+        assert!(split_front_matter("---\ntext\n---more").0.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plain_copy_preserves_bytes_and_title_only_saves_leave_the_file_alone() {
+        let (s, root) = store();
+        let raw = "---\r\n*plain*\r\n";
+        let doc = s.create(Some("💡".repeat(110)), raw, "txt").unwrap();
+        let before = fs::metadata(&doc.meta.path).unwrap();
+        let meta = s.save(&doc.meta.id, raw, Some("Name".into()), &doc.meta.revision).unwrap();
+        assert_ne!(doc.meta.revision, meta.revision);
+        assert_eq!(fs::metadata(&doc.meta.path).unwrap().ino(), before.ino());
+        assert_eq!(fs::read_to_string(&doc.meta.path).unwrap(), raw);
+        assert_eq!(s.read(&doc.meta.id).unwrap().meta.title, "Name");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_title_beats_prefix_and_duplicate_ids_cannot_redirect_a_save() {
+        let (s, root) = store();
+        let a = s.create(Some("Project".into()), "a", "md").unwrap();
+        s.create(Some("Project notes".into()), "b", "md").unwrap();
+        assert_eq!(s.keyword_search("project", 1).unwrap()[0].note.id, a.meta.id);
+        fs::copy(&a.meta.path, s.dir.join("duplicate.md")).unwrap();
+        assert!(s.save(&a.meta.id, "lost", None, &a.meta.revision).unwrap_err().contains("Multiple files"));
         fs::remove_dir_all(root).unwrap();
     }
 }
