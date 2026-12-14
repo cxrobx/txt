@@ -31,6 +31,8 @@ const RESCAN: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Deserialize)]
 pub struct Config {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     #[serde(default = "default_url")]
     pub url: String,
     #[serde(default = "default_model")]
@@ -40,6 +42,7 @@ pub struct Config {
     #[serde(default)]
     pub titles: TitleConfig,
 }
+fn default_enabled() -> bool { true }
 fn default_url() -> String {
     "http://127.0.0.1:11434".into()
 }
@@ -53,10 +56,16 @@ fn default_idle() -> u64 {
 impl Config {
     /// `config.json` in the app's support folder; every key is optional.
     pub fn load(support: &Path) -> Self {
-        std::fs::read_to_string(support.join("config.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| serde_json::from_str("{}").unwrap())
+        let mut defaults: Config = serde_json::from_str("{}").unwrap();
+        match std::fs::read_to_string(support.join("config.json")) {
+            Ok(s) => if let Ok(config) = serde_json::from_str(&s) { return config; },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return defaults,
+            Err(_) => {}
+        }
+        // A damaged file may contain an opt-out. Wait for a valid config.
+        defaults.enabled = false;
+        defaults.titles.enabled = false;
+        defaults
     }
 
     /// Each model family wants its own task prefixes; a wrong one quietly
@@ -102,7 +111,7 @@ pub struct Hit {
 
 pub struct Index {
     conn: Mutex<Connection>,
-    pub cfg: Config,
+    support: std::path::PathBuf,
     /// Note id → when it was last saved in txt.
     edits: Mutex<HashMap<String, Instant>>,
     flush: AtomicBool,
@@ -120,8 +129,11 @@ impl Index {
         )
         .expect("create index tables");
         let status = Status { model: cfg.model.clone(), ..Default::default() };
-        Index { conn: Mutex::new(conn), cfg, edits: Mutex::new(HashMap::new()), flush: AtomicBool::new(false), status: Mutex::new(status) }
+        Index { conn: Mutex::new(conn), support: support.into(), edits: Mutex::new(HashMap::new()), flush: AtomicBool::new(false), status: Mutex::new(status) }
     }
+
+    // Both long-running processes see settings changes without a restart.
+    pub fn config(&self) -> Config { Config::load(&self.support) }
 
     pub fn touch(&self, id: &str) {
         self.edits.lock().unwrap().insert(id.to_string(), Instant::now());
@@ -136,18 +148,18 @@ impl Index {
         self.status.lock().unwrap().clone()
     }
 
-    fn embed(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>, String> {
+    fn embed(cfg: &Config, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>, String> {
         #[derive(Deserialize)]
         struct Reply {
             embeddings: Vec<Vec<f32>>,
         }
         let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(timeout).build();
         let reply: Reply = agent
-            .post(&format!("{}/api/embed", self.cfg.url.trim_end_matches('/')))
-            .send_json(serde_json::json!({ "model": self.cfg.model, "input": inputs }))
+            .post(&format!("{}/api/embed", cfg.url.trim_end_matches('/')))
+            .send_json(serde_json::json!({ "model": cfg.model, "input": inputs }))
             .map_err(|e| match e {
-                ureq::Error::Status(code, r) => format!("{} answered {code}: {}", self.cfg.url, r.into_string().unwrap_or_default()),
-                other => format!("No embedding model at {} ({other})", self.cfg.url),
+                ureq::Error::Status(code, r) => format!("{} answered {code}: {}", cfg.url, r.into_string().unwrap_or_default()),
+                other => format!("No embedding model at {} ({other})", cfg.url),
             })?
             .into_json()
             .map_err(|e| e.to_string())?;
@@ -160,8 +172,7 @@ impl Index {
     /// Titles the notes that want one (see `titles::wants_title`), skipping
     /// any still being edited. Stops at the first error: if the model isn't
     /// there, one failed request per batch is the whole cost.
-    fn retitle(&self, store: &Store, recent: &HashSet<String>, on_title: &dyn Fn(&str)) {
-        let cfg = &self.cfg.titles;
+    fn retitle(&self, cfg: &TitleConfig, store: &Store, recent: &HashSet<String>, on_title: &dyn Fn(&str)) {
         if !cfg.enabled {
             return;
         }
@@ -179,9 +190,11 @@ impl Index {
             if recent.contains(&meta.id) || !titles::wants_title(&meta.title_source, len, titled.get(&meta.id).copied()) {
                 continue;
             }
+            if !self.config().titles.enabled { break; }
             used = true;
             match titles::generate(cfg, &body) {
                 Ok(title) => {
+                    if !self.config().titles.enabled { break; }
                     // Refused if you edited or titled the note meanwhile; it's
                     // simply looked at again next batch.
                     if store.set_auto_title(&meta.id, &title, &meta.revision).is_ok() {
@@ -209,7 +222,8 @@ impl Index {
     /// Brings the index in line with the folder. Notes edited in the last
     /// `idle_secs` wait (unless `all`), so typing never wakes the model.
     pub fn sync(&self, store: &Store, all: bool, on_title: &dyn Fn(&str)) {
-        let idle = Duration::from_secs(self.cfg.idle_secs);
+        let cfg = self.config();
+        let idle = Duration::from_secs(cfg.idle_secs);
         let recent: HashSet<String> = if all {
             HashSet::new()
         } else {
@@ -217,7 +231,8 @@ impl Index {
         };
         // Titles first: the title is part of what gets embedded, so titling
         // afterwards would embed each newly titled note twice.
-        self.retitle(store, &recent, on_title);
+        self.retitle(&cfg.titles, store, &recent, on_title);
+        if !cfg.enabled { return; }
         let Ok(docs) = store.all() else { return };
         let known: HashMap<String, (String, String)> = {
             let conn = self.conn.lock().unwrap();
@@ -238,7 +253,7 @@ impl Index {
             .iter()
             .filter(|(m, body)| {
                 let hash = content_hash(&m.title, body);
-                known.get(&m.id).map(|(h, model)| h != &hash || model != &self.cfg.model).unwrap_or(true) && !recent.contains(&m.id)
+                known.get(&m.id).map(|(h, model)| h != &hash || model != &cfg.model).unwrap_or(true) && !recent.contains(&m.id)
             })
             .collect();
 
@@ -253,14 +268,15 @@ impl Index {
                     continue;
                 }
                 for (i, chunk) in chunks(body).into_iter().enumerate() {
-                    let input = self.cfg.document(&meta.title, &chunk);
+                    let input = cfg.document(&meta.title, &chunk);
                     jobs.push((n, i, chunk, input));
                 }
             }
             let mut vectors = Vec::with_capacity(jobs.len());
             for batch in jobs.chunks(BATCH) {
+                if !self.config().enabled { return; }
                 let inputs: Vec<String> = batch.iter().map(|j| j.3.clone()).collect();
-                match self.embed(&inputs, Duration::from_secs(180)) {
+                match Self::embed(&cfg, &inputs, Duration::from_secs(180)) {
                     Ok(v) => vectors.extend(v),
                     Err(e) => {
                         error = Some(e);
@@ -278,7 +294,7 @@ impl Index {
                     }
                     tx.execute(
                         "INSERT INTO notes (id, hash, model) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET hash = ?2, model = ?3",
-                        params![meta.id, content_hash(&meta.title, body), self.cfg.model],
+                        params![meta.id, content_hash(&meta.title, body), cfg.model],
                     )
                     .unwrap();
                 }
@@ -290,9 +306,10 @@ impl Index {
             .conn
             .lock()
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM notes WHERE model = ?1", params![self.cfg.model], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM notes WHERE model = ?1", params![cfg.model], |r| r.get(0))
             .unwrap_or(0);
         let mut status = self.status.lock().unwrap();
+        status.model = cfg.model.clone();
         status.indexed = indexed;
         status.total = docs.len();
         if !stale.is_empty() {
@@ -302,7 +319,9 @@ impl Index {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
-        let q = self.embed(&[self.cfg.query(query)], Duration::from_secs(30)).inspect_err(|e| {
+        let cfg = self.config();
+        if !cfg.enabled { return Ok(Vec::new()); }
+        let q = Self::embed(&cfg, &[cfg.query(query)], Duration::from_secs(30)).inspect_err(|e| {
             let mut s = self.status.lock().unwrap();
             s.available = false;
             s.error = Some(e.clone());
@@ -319,7 +338,7 @@ impl Index {
             .map_err(|e| e.to_string())?;
         let mut best: HashMap<String, (f32, String)> = HashMap::new();
         let rows = stmt
-            .query_map(params![self.cfg.model], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))
+            .query_map(params![cfg.model], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))
             .map_err(|e| e.to_string())?;
         for (id, text, blob) in rows.flatten() {
             let v = from_blob(&blob);
@@ -348,7 +367,7 @@ pub fn run(app: AppHandle) {
         std::thread::sleep(Duration::from_secs(5));
         let index = app.state::<Index>();
         let store = app.state::<Store>();
-        let idle = Duration::from_secs(index.cfg.idle_secs);
+        let idle = Duration::from_secs(index.config().idle_secs);
         let flush = index.flush.swap(false, Ordering::SeqCst);
         let settled = {
             let mut edits = index.edits.lock().unwrap();

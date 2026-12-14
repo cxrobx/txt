@@ -11,7 +11,7 @@ Source available under the [Business Source License 1.1](LICENSE): free for pers
 - **Safer saves.** ⌘S saves immediately. If a write fails, the tab stays open so you can retry or save a copy. When another editor changes the note, choose **Save a copy** to keep both versions, **Keep mine** to overwrite that revision, or **Load theirs** to discard your local edits. A copy keeps the original file type.
 - **Faster lookup.** ⌘P ranks exact titles first, highlights matching words and waits for the current keyword search when you hit Return quickly. The footer shows a word count for the active note.
 - **Light or dark.** View → Appearance: follow macOS (the default), or always Light or always Dark.
-- **Recently closed.** With nothing typed, ⌘P lists the notes you closed lately, then the rest by last edit. ⌘⇧T reopens the last one closed, even after a restart.
+- **Recently closed.** With nothing typed, ⌘P lists pins first, then recently closed notes and the rest by last edit. ⌘⇧T reopens the last one closed, even after a restart.
 - **Markdown that renders as you type.** Headings, lists, checklists, quotes, code, tables and links. Select text for a formatting toolbar; ⌘K adds a link, and ⌘-click follows one. The editor comes from [Margin Notes](https://github.com/cxrobx/Margin).
 - **Plain files.** Notes live in `~/Documents/scratchpad` as `.md` files with a small front-matter block (`id`, `title`). Older `.txt` files open as plain text and are saved back exactly as typed, never converted to Markdown.
 - **Search by meaning (optional).** With a local embedding model running, ⌘P also lists notes *related* to what you typed, not just ones containing the words. See [Meaning search](#meaning-search).
@@ -19,6 +19,29 @@ Source available under the [Business Source License 1.1](LICENSE): free for pers
 - **Live reload.** An edit made outside txt (an agent through the MCP, another editor, a sync) shows up in open tabs within a second. A tab you're typing in keeps your text and asks before loading theirs.
 - **Open With.** Finder's Open With, or any app that hands txt a file in the notes folder, opens it as that note. txt never makes itself the default app for .txt or .md.
 - **Links that don't break.** `txt://note/<id>` opens a note (File → Copy Link to Note, ⇧⌘C). Changing the title keeps the link. Markdown files with an embedded id also keep their link after a file rename. `txt://new?name=…` opens a new named note.
+
+## Note tools
+
+Open **Note actions** (… or the pin icon) in the tab bar, or use the shortcuts below.
+
+| Shortcut | Action |
+| --- | --- |
+| ⌃⌥⌘N | Quick Capture opens a floating note while txt is running. ⌘Return, Done or Escape saves and closes it. A blank capture leaves no file. |
+| ⌘, | Settings changes the body font, text size, maximum width, autosave delay (150–5000 ms), models and Quick Capture shortcut. Pick N, J, Space or Off. |
+| ⌘F or ⌥⌘F | Find or replace literal text in the active note. Use ⌘G and ⇧⌘G for next and previous. Match case is optional. In Markdown, find searches visible text within each paragraph, including text across inline formatting. |
+| ⇧⌘P | Pin or unpin the current note in ⌘P. |
+| ⇧⌘B | Show other saved notes linking here. Use ⇧⌘C to copy a link. |
+| ⇧⌘H | Preview older versions, open a separate copy or restore the original. Restoring also records the version you replace. |
+
+In ⌘P or the MCP search tool, try `title:"project plan" type:md "next steps" after:2026-01-01 before:2026-02-01`. All conditions must match. Dates use the file's local modification day and exclude the specified dates. Type accepts `txt` or `md`. A quoted phrase matches consecutive text, ignoring case. Filters and phrases skip related results.
+
+### History and recovery
+
+txt records the previous title and body before a save, including an auto title or an MCP edit. While running, it also watches the folder about once a second. Edits from other tools between scans can be missed. History starts when this version first sees a note. It keeps up to 50 snapshots per note including the latest observed version.
+
+After an unexpected exit, txt reopens the tabs from its last completed checkpoint. Review recovered edits before saving. If the file also changed, you can save a copy or choose which version to keep. Cleanly closed windows clear their checkpoints. The last keystrokes before a crash may be missing.
+
+Pins, checkpoints and history live in `~/Library/Application Support/com.cx.txt/library.db`. This local SQLite file contains readable copies of note text, including history that can remain after you move a note to Trash. Include the support folder in backups if you want to keep this data.
 
 ## Install
 
@@ -55,10 +78,10 @@ ollama pull embeddinggemma
 
 txt then embeds your notes in the background, in batches: a save only marks a note as changed, and the changes are embedded together once you've stopped typing for a few minutes, or when you close the window. Models served this way unload when idle, so the model is only in memory while a batch or a search runs. The index (a few MB) lives in `~/Library/Application Support/com.cx.txt/index.db`.
 
-To use a different model or server, create `~/Library/Application Support/com.cx.txt/config.json`; every key is optional:
+Choose the embedding model in Settings. For a custom server or idle time, edit `~/Library/Application Support/com.cx.txt/config.json`. Every key is optional.
 
 ```json
-{ "url": "http://127.0.0.1:11434", "model": "embeddinggemma", "idle_secs": 180 }
+{ "enabled": true, "url": "http://127.0.0.1:11434", "model": "embeddinggemma", "idle_secs": 180 }
 ```
 
 `model` can be any embedding model the server offers; EmbeddingGemma and `nomic-embed-text` get their recommended task prefixes. Changing it re-embeds every note.
@@ -93,7 +116,9 @@ claude mcp add --scope user --transport http txt http://127.0.0.1:18703/mcp
 ## Develop
 
 ```sh
-npm test                                        # save queue and recent notes
+npm test                                        # saving, recovery, find and recent notes
+npx playwright install webkit                   # once, for the optional UI checks
+npm run test:ui                                 # WebKit with in-memory Tauri fixtures
 (cd src-tauri && cargo test --locked)           # native app, note store and MCP
 TXT_NOTES_DIR=/tmp/txt-notes TXT_SUPPORT_DIR=/tmp/txt-support npx tauri dev   # a scratch folder and index
 ```

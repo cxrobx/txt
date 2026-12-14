@@ -1,4 +1,8 @@
 mod appearance;
+mod library;
+mod commands;
+mod search;
+mod preferences;
 mod closed;
 pub mod embed;
 pub mod mcp;
@@ -8,12 +12,11 @@ mod update;
 
 use embed::{Hit, Index, Status};
 use notes::{KeywordHit, NoteDoc, NoteMeta, Store};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, TitleBarStyle, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 
-static WINDOWS: AtomicUsize = AtomicUsize::new(0);
 /// Something was handed to txt at launch, so the blank fallback window stays shut.
 static OPENING_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The window menu commands go to. Tracked from focus events, because a window
@@ -36,8 +39,7 @@ fn watch(app: AppHandle) {
     let store = app.state::<Store>();
     let mut seen = store.stamps().unwrap_or_default();
     let mut sidecar = store.index_stamp();
-    let revisions = |notes: Vec<NoteMeta>| notes.into_iter().map(|n| (n.id, n.revision)).collect::<std::collections::HashMap<_, _>>();
-    let mut previous = revisions(store.list().unwrap_or_default());
+    let mut previous = store.observe(&Default::default()).unwrap_or_default();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let Ok(now) = store.stamps() else { continue };
@@ -45,8 +47,7 @@ fn watch(app: AppHandle) {
         if seen == now && sidecar == index {
             continue;
         }
-        let Ok(notes) = store.list() else { continue };
-        let fresh = revisions(notes);
+        let Ok(fresh) = store.observe(&previous) else { continue };
         for id in fresh.keys().chain(previous.keys().filter(|id| !fresh.contains_key(*id))) {
             if previous.get(id) != fresh.get(id) {
                 app.state::<Index>().touch(id);
@@ -211,14 +212,69 @@ fn open_external(target: String) -> Result<(), String> {
 /// name on the first keystroke. Neither: a new untitled note, also created
 /// lazily, so a window opened and closed leaves no empty file behind.
 fn new_window(app: &AppHandle, note: Option<&str>, name: Option<&str>) -> tauri::Result<WebviewWindow> {
-    let n = WINDOWS.fetch_add(1, Ordering::SeqCst);
+    note_window(app, note, name, None)
+}
+
+fn settings_window(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(w) = app.get_webview_window("w-settings") {
+        w.unminimize()?;
+        return w.set_focus();
+    }
+    WebviewWindowBuilder::new(app, "w-settings", WebviewUrl::App("index.html?settings=1".into()))
+        .title("txt Settings").theme(appearance::theme()).inner_size(495.0, 600.0)
+        .min_inner_size(390.0, 350.0).center().build()?.set_focus()
+}
+
+#[cfg(target_os = "macos")]
+mod capture_focus {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static PREVIOUS: AtomicI32 = AtomicI32::new(0);
+
+    pub fn remember() {
+        if let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() {
+            let pid = app.processIdentifier();
+            if pid > 0 && pid != std::process::id() as i32 {
+                PREVIOUS.store(pid, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn restore() {
+        let pid = PREVIOUS.swap(0, Ordering::Relaxed);
+        // Don't steal focus if the user left TXT while saving.
+        if pid > 0 && NSRunningApplication::currentApplication().isActive() {
+            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+                app.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+        }
+    }
+}
+
+fn capture(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    capture_focus::remember();
+    if let Some(w) = app.get_webview_window("w-capture") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    } else {
+        let _ = note_window(app, None, None, Some("w-capture"));
+    }
+}
+
+fn note_window(app: &AppHandle, note: Option<&str>, name: Option<&str>, existing: Option<&str>) -> tauri::Result<WebviewWindow> {
+    let label = existing.map(String::from).unwrap_or_else(|| format!("w-{}",uuid::Uuid::new_v4()));
+    let quick = label == "w-capture";
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     match (note, name) {
         (Some(id), _) => query.append_pair("note", id),
         (None, Some(name)) => query.append_pair("name", name),
         _ => query.append_pair("new", "1"),
     };
-    let mut builder = WebviewWindowBuilder::new(app, format!("w-{n}"), WebviewUrl::App(format!("index.html?{}", query.finish()).into()))
+    if quick { query.append_pair("capture", "1"); }
+    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(format!("index.html?{}", query.finish()).into()))
         .title("txt")
         .inner_size(620.0, 680.0)
         .min_inner_size(360.0, 260.0)
@@ -228,7 +284,9 @@ fn new_window(app: &AppHandle, note: Option<&str>, name: Option<&str>) -> tauri:
         .traffic_light_position(tauri::LogicalPosition::new(14.0, 20.0))
         .disable_drag_drop_handler();
     // Cascade from the window you're in, like TextEdit.
-    if let Some(prev) = focused(app) {
+    if quick {
+        builder = builder.inner_size(510.0, 280.0).always_on_top(true).visible_on_all_workspaces(true).center();
+    } else if let Some(prev) = focused(app) {
         if let (Ok(pos), Ok(scale)) = (prev.outer_position(), prev.scale_factor()) {
             let p = pos.to_logical::<f64>(scale);
             builder = builder.position(p.x + 26.0, p.y + 26.0);
@@ -314,6 +372,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         &[
             &PredefinedMenuItem::about(app, Some("About txt"), None)?,
+            &item("settings", "Settings…", "CmdOrCtrl+Comma")?,
             &MenuItem::with_id(app, "check-updates", "Check for Updates…", true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::hide(app, None)?,
@@ -328,6 +387,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         &[
             &item("new-window", "New Note", "CmdOrCtrl+N")?,
+            &MenuItem::with_id(app, "capture", "Quick Capture", true, None::<&str>)?,
             &item("new-tab", "New Tab", "CmdOrCtrl+T")?,
             &item("save", "Save", "CmdOrCtrl+S")?,
             &item("switch", "Open Note…", "CmdOrCtrl+P")?,
@@ -336,6 +396,9 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &item("close-tab", "Close Tab", "CmdOrCtrl+W")?,
             &item("close-window", "Close Window", "CmdOrCtrl+Shift+W")?,
             &PredefinedMenuItem::separator(app)?,
+            &item("pin", "Toggle Pin", "CmdOrCtrl+Shift+P")?,
+            &item("history", "Version History…", "CmdOrCtrl+Shift+H")?,
+            &item("backlinks", "Backlinks…", "CmdOrCtrl+Shift+B")?,
             &item("copy-link", "Copy Link to Note", "CmdOrCtrl+Shift+C")?,
             &item("reveal", "Show in Finder", "CmdOrCtrl+Shift+R")?,
             &item("trash", "Move to Trash", "CmdOrCtrl+Backspace")?,
@@ -353,6 +416,11 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
             &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("find", "Find…", "CmdOrCtrl+F")?,
+            &item("replace", "Find and Replace…", "CmdOrCtrl+Alt+F")?,
+            &item("find-next", "Find Next", "CmdOrCtrl+G")?,
+            &item("find-prev", "Find Previous", "CmdOrCtrl+Shift+G")?,
         ],
     )?;
     let mut checks = Vec::new();
@@ -393,6 +461,12 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
             handle_urls_later(app, argv.into_iter().filter(|a| a.starts_with("txt://")).collect());
         }))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, event| {
+            if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                let h = app.clone();
+                std::thread::spawn(move || { let _ = h.run_on_main_thread({ let app = h.clone(); move || capture(&app) }); });
+            }
+        }).build())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -401,6 +475,10 @@ pub fn run() {
         .manage(closed::ClosedList::open(&support))
         .menu(menu)
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::WindowEvent::Destroyed) && window.label() == "w-capture" {
+                capture_focus::restore();
+            }
             if let tauri::WindowEvent::Focused(true) = event {
                 *LAST_FOCUSED.lock().unwrap() = window.label().to_string();
             }
@@ -410,6 +488,11 @@ pub fn run() {
                 let _ = new_window(app, None, None);
             }
             id if id.starts_with("appearance-") => appearance::set(app, &id["appearance-".len()..]),
+            "settings" => { let _ = settings_window(app); }
+            "capture" => capture(app),
+            "close-tab" | "close-window" if focused(app).is_some_and(|w| w.label() == "w-settings") => {
+                if let Some(w) = app.get_webview_window("w-settings") { let _ = w.close(); }
+            }
             "quit" => update::close_then_exit(app.clone(), false),
             "check-updates" => {
                 tauri::async_runtime::spawn(update::check(app.clone(), true));
@@ -426,8 +509,18 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![list_notes, read_note, create_note, save_note, trash_note, open_window, open_external, copy_text, reveal, search_keyword, search_semantic, embed_status, flush_embeddings, closed_notes, record_closed, forget_closed, set_appearance])
+        .invoke_handler(tauri::generate_handler![
+            commands::versions, commands::snapshot, commands::restore_version, commands::pins, commands::set_pin,
+            commands::backlinks, commands::recovery, commands::checkpoint, commands::show_settings, commands::quick_capture,
+            preferences::preferences, preferences::save_preferences, list_notes, read_note, create_note, save_note, trash_note, open_window, open_external, copy_text, reveal, search_keyword, search_semantic, embed_status, flush_embeddings, closed_notes, record_closed, forget_closed, set_appearance])
         .setup(|app| {
+            preferences::init(app.handle());
+            let sessions = app.state::<Store>().library.windows().unwrap_or_default();
+            for label in sessions {
+                if label == "w-capture" || label.strip_prefix("w-").is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()) {
+                    let _ = note_window(app.handle(), None, None, Some(&label));
+                }
+            }
             let worker = app.handle().clone();
             std::thread::spawn(move || embed::run(worker));
             let watcher = app.handle().clone();

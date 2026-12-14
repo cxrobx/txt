@@ -18,9 +18,19 @@ Tauri 2 (Rust) + React + Tiptap. The editor is lifted from [Margin Notes](https:
 | `src/TabBar.jsx` | Onyx's tab bar (`ask-widget/src/onyx/tabs_ui.py`), minus auto-hide and split view: 180→88 px pills, overflow into the ⌄ list, hover-widen with scrolling titles, drag to reorder. Widths and `hidden` are set on the DOM, never through React props |
 | `src-tauri/src/closed.rs` + `src/recents.mjs` | Recently closed notes: one app-wide `closed.json` (newest 20); the empty ⌘P lists them, ⌘⇧T reopens the newest |
 | `src-tauri/src/appearance.rs` | View → Appearance (System / Light / Dark), saved as `appearance` in the support folder. It sets each window's own theme; the page follows through `prefers-color-scheme` (`main.jsx`), so the web side has no setting |
+| `src-tauri/src/library.rs` + `src/recovery.mjs` | Durable support/library.db holds version snapshots, pins and crash sessions. Clean tabs store IDs. Unsaved work requires review on restart. |
+| `src-tauri/src/search.rs` | Shared query parser for ⌘P and MCP, plus backlinks from saved bodies |
+| `src-tauri/src/preferences.rs` + `src/Settings.jsx` | Merge settings into config.json, register Quick Capture, emit live changes to open windows |
+| `src/FindBar.jsx` + `src/find.mjs` | Literal search and replace in plain text and rich text blocks |
 | `src/Switcher.jsx` | ⌘P: keyword hits at once, "Related" (meaning) hits after a 400 ms pause |
 | `src/editor/` | Margin's editor, minus attachments, plus `txt://` links and ⌘-click |
 | `integrations/alfred/` | The Alfred workflow: `txt-open.sh` (the script) and `build.py` (writes `dist/txt.alfredworkflow`) |
+
+## Local state
+
+- Keep the library separate from the rebuildable embedding cache. Capture a snapshot before overwriting a note, while holding the store lock. Never acquire the store lock while holding the SQLite connection. History includes up to 50 distinct consecutive revisions per ID and survives Trash.
+- Window labels identify checkpoints. Restore only UUID note windows or the single `w-capture` window. Settings uses `w-settings` and has no note session. The global shortcut dispatches outside the plugin callback before creating a window.
+- For isolated tests set both `TXT_NOTES_DIR` and `TXT_SUPPORT_DIR` to scratch folders and `TXT_NO_UPDATE=1`. Disable model features in the scratch config for offline tests.
 
 ## Notes on disk
 

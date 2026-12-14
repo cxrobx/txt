@@ -64,6 +64,7 @@ pub struct KeywordHit {
 pub struct Store {
     pub dir: PathBuf,
     index_path: PathBuf,
+    pub library: crate::library::Library,
     cache: Mutex<HashMap<String, Cached>>,
 }
 
@@ -104,7 +105,7 @@ impl Store {
         let _ = fs::create_dir_all(&dir);
         let _ = fs::create_dir_all(&support);
         let index_path = support.join("index.json");
-        Store { dir, index_path, cache: Mutex::default() }
+        Store { dir, index_path, library: crate::library::Library::new(&support), cache: Mutex::default() }
     }
 
     fn index(&self) -> Result<LockedIndex, String> {
@@ -247,33 +248,30 @@ impl Store {
         Ok(out)
     }
 
-    /// Full-text keyword search: every word must appear in the title or body.
-    /// Exact title, title prefix, then number of title hits and recency.
     pub fn keyword_search(&self, query: &str, limit: usize) -> Result<Vec<KeywordHit>, String> {
-        let query = query.trim().to_lowercase();
-        let words: Vec<&str> = query.split_whitespace().collect();
-        if words.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut hits: Vec<(usize, u64, KeywordHit)> = self
-            .all()?
-            .into_iter()
-            .filter_map(|(meta, body)| {
-                let title = meta.title.to_lowercase();
-                let text = body.to_lowercase();
-                let file = meta.file.to_lowercase();
-                if !words.iter().all(|&w| title.contains(w) || text.contains(w) || file.contains(w)) {
-                    return None;
+        crate::search::Query::parse(query)?.search(self, limit)
+    }
+
+    /// Take a baseline and then record only changed notes, in file-write order.
+    pub fn observe(&self, previous: &HashMap<String, String>) -> Result<HashMap<String, String>, String> {
+        let mut locked = self.index()?;
+        let mut fresh = HashMap::new();
+        for note in self.catalog(&mut locked.index)? {
+            if previous.get(&note.id) != Some(&note.revision) {
+                if let Some((current, body)) = self.meta_for(Path::new(&note.path), &mut locked.index, &mut false) {
+                    if current.revision == note.revision { self.library.remember(&current, &body)?; }
                 }
-                let score = if title == query { words.len() + 2 }
-                    else if title.starts_with(&query) { words.len() + 1 }
-                    else { words.iter().filter(|&&w| title.contains(w)).count() };
-                let snippet = words.iter().filter_map(|&w| text.find(w)).min().map(|at| around(&body, at)).unwrap_or_default();
-                Some((score, meta.modified, KeywordHit { note: meta, snippet }))
-            })
-            .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        Ok(hits.into_iter().take(limit).map(|h| h.2).collect())
+            }
+            fresh.insert(note.id, note.revision);
+        }
+        Ok(fresh)
+    }
+
+    pub fn restore(&self, id: &str, number: i64, expected: &str) -> Result<NoteDoc, String> {
+        let old = self.library.snapshot(id, number)?;
+        let title = if old.source == "derived" { String::new() } else { old.title };
+        let meta = self.write(id, Some(&old.body), Some(title), expected, old.source == "auto")?;
+        Ok(NoteDoc { meta, body: old.body })
     }
 
     fn find(&self, index: &mut Index, id: &str) -> Result<NoteDoc, String> {
@@ -296,14 +294,14 @@ impl Store {
 
     /// None keeps the current title. An empty title clears it.
     pub fn save(&self, id: &str, body: &str, title: Option<String>, expected: &str) -> Result<NoteMeta, String> {
-        self.write(id, Some(body), title, expected)
+        self.write(id, Some(body), title, expected, false)
     }
 
     pub fn set_auto_title(&self, id: &str, title: &str, expected: &str) -> Result<NoteMeta, String> {
-        self.write(id, None, Some(title.into()), expected)
+        self.write(id, None, Some(title.into()), expected, true)
     }
 
-    fn write(&self, id: &str, body: Option<&str>, title: Option<String>, expected: &str) -> Result<NoteMeta, String> {
+    fn write(&self, id: &str, body: Option<&str>, title: Option<String>, expected: &str, auto: bool) -> Result<NoteMeta, String> {
         let mut locked = self.index()?;
         let index = &mut locked.index;
         let doc = self.find(index, id)?;
@@ -311,10 +309,10 @@ impl Store {
         if meta.revision != expected {
             return Err("conflict: the note changed on disk since it was opened".into());
         }
-        let auto = body.is_none();
-        if auto && meta.title_source == "manual" {
+        if body.is_none() && meta.title_source == "manual" {
             return Err("the note has a title of its own".into());
         }
+        self.library.remember(&meta, &doc.body)?;
         let path = Path::new(&meta.path);
         let body = body.unwrap_or(&doc.body);
         let title = title.map(|t| t.trim().to_string());
@@ -403,6 +401,7 @@ impl Store {
         if doc.meta.revision != expected {
             return Err("conflict: the file changed before it could be moved to Trash".into());
         }
+        self.library.remember(&doc.meta, &doc.body)?;
         let path = PathBuf::from(doc.meta.path);
         let trash = dirs::home_dir().ok_or("No home folder")?.join(".Trash");
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -435,7 +434,7 @@ fn staged(path: &Path, contents: &str) -> std::io::Result<NamedTempFile> {
     Ok(tmp)
 }
 
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     staged(path, contents)?.persist(path)?;
     Ok(())
 }
@@ -486,7 +485,7 @@ fn preview(body: &str, skip_first: bool) -> String {
 
 /// ~140 characters of `body` around byte offset `at`, on one line. `at` comes
 /// from the lowercased text, which can differ in length, so it is clamped.
-fn around(body: &str, at: usize) -> String {
+pub(crate) fn around(body: &str, at: usize) -> String {
     let at = at.min(body.len());
     let start = body[..body.floor_char_boundary(at)].char_indices().rev().nth(50).map(|(i, _)| i).unwrap_or(0);
     let flat = body[start..].split_whitespace().collect::<Vec<_>>().join(" ");

@@ -30,7 +30,7 @@ pub struct TxtMcp {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SearchParams {
-    #[schemars(description = "Words or a description of what the note is about.")]
+    #[schemars(description = "Words or a description. Use quoted phrases, title:, type:md, type:txt, before:YYYY-MM-DD or after:YYYY-MM-DD for exact filtering.")]
     pub query: String,
     #[schemars(description = "Most results to return (default 10).")]
     pub limit: Option<usize>,
@@ -108,7 +108,7 @@ fn search_text(store: &Store, index: &Index, p: &SearchParams) -> Result<String,
         seen.insert(hit.note.id.clone());
         out.push(line(&hit.note, &hit.snippet));
     }
-    let related = if out.len() >= limit {
+    let related = if out.len() >= limit || crate::search::Query::parse(&p.query)?.structured || !index.config().enabled {
         vec![]
     } else {
         match index.search(&p.query, limit) {

@@ -9,10 +9,10 @@ export function createSaver({ api, get, update, delay = 600 }) {
     const tab = get(key);
     if (!tab) return;
     pending.set(key, { body: tab.body, ...pending.get(key), ...patch });
-    if (tab.status === 'conflict') return;
+    if (tab.status === 'conflict' || tab.status === 'recovered') return;
     update(key, { status: 'dirty' });
     cancel(key);
-    timers.set(key, setTimeout(() => flush(key), delay));
+    timers.set(key, setTimeout(() => flush(key), typeof delay === 'function' ? delay() : delay));
   }
 
   async function save(tab, work, action) {
@@ -47,7 +47,7 @@ export function createSaver({ api, get, update, delay = 600 }) {
     while (pending.has(key)) {
       cancel(key);
       const tab = get(key);
-      if (!tab || (tab.status === 'conflict' && !action)) return;
+      if (!tab || (['conflict', 'recovered'].includes(tab.status) && !action)) return;
       const work = pending.get(key);
       pending.delete(key);
       try {

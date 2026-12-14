@@ -1,7 +1,8 @@
 // Margin's editor extensions (renderer/rich-extensions.mjs), minus attachments,
 // plus txt:// links and ⌘-click to open a link from the always-editing view.
 import { Extension, InputRule } from '@tiptap/core';
-import { Plugin } from '@tiptap/pm/state';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import { Markdown } from '@tiptap/markdown';
 import TaskList from '@tiptap/extension-task-list';
@@ -13,6 +14,27 @@ import { TableKit } from '@tiptap/extension-table';
 import Image from '@tiptap/extension-image';
 import { safeAppHref } from './app-links.mjs';
 import { formattingActions } from './rich-shortcuts.mjs';
+
+// Search decorations never enter the Markdown or undo history.
+export const findKey = new PluginKey('txt-find');
+const FindMarks = Extension.create({
+  name: 'txtFind',
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      key: findKey,
+      state: {
+        init: () => DecorationSet.empty,
+        apply(tr, marks) {
+          const search = tr.getMeta(findKey);
+          if (!search) return tr.docChanged ? DecorationSet.empty : marks;
+          return DecorationSet.create(tr.doc, search.ranges.map(({ from, to }, i) =>
+            Decoration.inline(from, to, { class: i === search.active ? 'match current' : 'match' })));
+        },
+      },
+      props: { decorations: state => findKey.getState(state) },
+    })];
+  },
+});
 
 const FormattingShortcuts = Extension.create({
   name: 'txtFormattingShortcuts',
@@ -95,7 +117,7 @@ export function richExtensions(placeholder, editLink, openLink) {
       link: { openOnClick: false, autolink: true, markdownLinks: true, defaultProtocol: 'https', protocols: ['http', 'https', 'mailto', 'txt', 'margin', 'file', 'obsidian', 'cxtasks', 'cxboards'], isAllowedUri: value => Boolean(safeAppHref(value)) },
       undoRedo: { depth: 200, newGroupDelay: 500 }
     }),
-    FormattingShortcuts.configure({ editLink }), LinkClick.configure({ openLink }), MarkdownPaste, MarkdownUnderline, MarkdownHighlight, TaskList, LiveTaskItem.configure({ nested: true, HTMLAttributes: { 'data-type': 'taskItem' } }),
+    FindMarks, FormattingShortcuts.configure({ editLink }), LinkClick.configure({ openLink }), MarkdownPaste, MarkdownUnderline, MarkdownHighlight, TaskList, LiveTaskItem.configure({ nested: true, HTMLAttributes: { 'data-type': 'taskItem' } }),
     TableKit.configure({ table: { resizable: false } }), QuietImage,
     Placeholder.configure({ placeholder }), Markdown.configure({ markedOptions: { gfm: true } })
   ];

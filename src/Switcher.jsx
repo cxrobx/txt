@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FileText, Plus, RotateCcw, Sparkles } from 'lucide-react';
+import { FileText, Pin, Plus, RotateCcw, Sparkles } from 'lucide-react';
 import { relativeTime } from './titles.mjs';
 import { recentRows } from './recents.mjs';
 
@@ -8,7 +8,7 @@ const KEYWORD_DELAY = 80;
 // a pause in typing and never blocks the keyword results above it.
 const SEMANTIC_DELAY = 400;
 
-export default function Switcher({ notes, closed = [], openIds, api, onPick, onCreate, onClose }) {
+export default function Switcher({ pins = [], meaningEnabled = true, notes, closed = [], openIds, api, onPick, onCreate, onClose }) {
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const [keyword, setKeyword] = useState(null);
@@ -17,10 +17,13 @@ export default function Switcher({ notes, closed = [], openIds, api, onPick, onC
   const list = useRef(null);
   const enter = useRef(null);
   const q = query.trim();
+  const structured = /(?:^|\s)(?:title|type|before|after):|"/i.test(q);
+  const semanticEnabled = meaningEnabled && !structured;
   const waiting = Boolean(q) && keyword?.query !== q;
   const highlight = useMemo(() => {
     if (!q || q.length > 500) return text => text;
-    const words = [...new Set(q.split(/\s+/))].sort((a, b) => b.length - a.length);
+    const words = [...new Set(q.replace(/(?:^|\s)(type|after|before):\S+/gi, ' ').replace(/(?:^|\s)title:/gi, ' ').replaceAll('"', '').split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length);
+    if (!words.length) return text => text;
     const escaped = words.map(w => w.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&'));
     const pattern = new RegExp('(' + escaped.join('|') + ')', 'giu');
     return text => text.split(pattern).map((part, i) => i % 2 ? <mark key={i}>{part}</mark> : part);
@@ -33,31 +36,32 @@ export default function Switcher({ notes, closed = [], openIds, api, onPick, onC
     setIndex(0);
     if (!q) { setKeyword(null); setSemantic({ query: '', hits: [], pending: false }); return; }
     setKeyword(null);
-    setSemantic({ query: q, hits: [], pending: true });
+    setSemantic({ query: q, hits: [], pending: semanticEnabled });
     const k = setTimeout(() => api.searchKeyword(q)
       .then(hits => { if (live) setKeyword({ query: q, hits }); })
       .catch(error => { if (live) setKeyword({ query: q, hits: [], error: String(error) }); }), KEYWORD_DELAY);
-    const m = setTimeout(() => api.searchSemantic(q)
+    const m = semanticEnabled && setTimeout(() => api.searchSemantic(q)
       .then(hits => { if (live) setSemantic({ query: q, hits, pending: false }); })
       .catch(() => { if (live) setSemantic({ query: q, hits: [], pending: false }); })
       .finally(() => { if (live) api.embedStatus().then(setStatus).catch(() => {}); }), SEMANTIC_DELAY);
     return () => { live = false; clearTimeout(k); clearTimeout(m); };
-  }, [q]);
+  }, [q, semanticEnabled]);
 
   const rows = useMemo(() => {
     const q = query.trim();
     if (!q) {
       // Empty: notes closed lately, then the rest by last edit.
-      const recents = recentRows(notes, closed, openIds);
-      return [...recents.closed.map(r => ({ note: r.note, closedAt: r.closedAt })), ...recents.recent.map(note => ({ note, recent: true }))];
+      const pinned = pins.map(id => byId.get(id)).filter(Boolean).map(note => ({ note, pinned: true }));
+      const recents = recentRows(notes.filter(n => !pins.includes(n.id)), closed, openIds);
+      return [...pinned, ...recents.closed.map(r => ({ note: r.note, closedAt: r.closedAt })), ...recents.recent.map(note => ({ note, recent: true }))];
     }
     if (waiting) return [];
     const found = keyword.hits.map(note => ({ note, snippet: note.snippet }));
     const seen = new Set(found.map(r => r.note.id));
     const related = (semantic.query === q ? semantic.hits : []).filter(h => !seen.has(h.id) && byId.get(h.id)).map(h => ({ note: byId.get(h.id), snippet: h.snippet, related: true }));
     // The create row sits above Related, so late-arriving related notes never move it.
-    return [...found, { create: q }, ...related];
-  }, [query, keyword, semantic, notes, byId, closed, openIds, waiting]);
+    return [...found, ...(structured || keyword.error ? [] : [{ create: q }]), ...related];
+  }, [query, keyword, semantic, notes, byId, closed, openIds, waiting, pins, structured]);
 
   useEffect(() => { list.current?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' }); }, [index]);
   const choose = (row, mode) => row.create ? onCreate(row.create) : onPick(row.note.id, mode);
@@ -81,8 +85,8 @@ export default function Switcher({ notes, closed = [], openIds, api, onPick, onC
   };
   const firstRelated = rows.findIndex(r => r.related);
   const firstClosed = rows.findIndex(r => r.closedAt);
-  const firstRecent = firstClosed < 0 ? -1 : rows.findIndex(r => r.recent);
-  const meaning = !status ? '' : status.available || !status.error
+  const firstRecent = firstClosed < 0 && !rows[0]?.pinned ? -1 : rows.findIndex(r => r.recent);
+  const meaning = !meaningEnabled ? 'Meaning search off' : structured ? 'Filtered search' : !status ? '' : status.available || !status.error
     ? `Meaning search · ${status.indexed}/${status.total} notes`
     : 'Meaning search off: no embedding model running';
 
@@ -93,6 +97,7 @@ export default function Switcher({ notes, closed = [], openIds, api, onPick, onC
         onChange={e => { enter.current = null; setQuery(e.target.value); }} onKeyDown={onKey} spellCheck={false} />
       <ul id="note-options" aria-busy={waiting} ref={list} className="switcher-list" role="listbox">
         {rows.map((row, i) => <React.Fragment key={row.create ? 'create' : row.note.id}>
+          {i === 0 && row.pinned && <li className="switcher-section" role="presentation">Pinned</li>}
           {i === firstRelated && <li className="switcher-section" role="presentation">Related</li>}
           {i === firstClosed && <li className="switcher-section" role="presentation">Recently closed</li>}
           {i === firstRecent && <li className="switcher-section" role="presentation">Recent</li>}
@@ -101,7 +106,7 @@ export default function Switcher({ notes, closed = [], openIds, api, onPick, onC
                 <Plus size={14} /><span className="row-title">New note “{row.create}”</span>
               </li>
             : <li id={'option-' + i} role="option" aria-selected={i === index} className="switcher-row" onMouseMove={() => setIndex(i)} onClick={e => choose(row, e.altKey ? 'window' : e.metaKey ? 'tab' : 'here')}>
-                {row.related ? <Sparkles size={14} /> : row.closedAt ? <RotateCcw size={14} /> : <FileText size={14} />}
+                {pins.includes(row.note.id) ? <Pin size={14}/> : row.related ? <Sparkles size={14} /> : row.closedAt ? <RotateCcw size={14} /> : <FileText size={14} />}
                 <span className="row-text">
                   <span className="row-title">{highlight(row.note.title)}{openIds.has(row.note.id) && <em> · open</em>}</span>
                   {(row.snippet || row.note.preview) && <span className="row-preview">{highlight(row.snippet || row.note.preview)}</span>}
@@ -112,8 +117,10 @@ export default function Switcher({ notes, closed = [], openIds, api, onPick, onC
         {waiting && <li className="switcher-section" role="presentation">Searching notes…</li>}
         {!waiting && q && keyword?.error && <li className="switcher-empty" role="alert">{keyword.error}</li>}
         {!waiting && query.trim() && semantic.pending && <li className="switcher-section" role="presentation">Looking for related notes…</li>}
+        {!waiting && q && !rows.length && !keyword?.error && <li className="switcher-empty">No matching notes.</li>}
         {!q && !rows.length && <li className="switcher-empty">No notes yet.</li>}
       </ul>
+      <div className="filter-help">Try <kbd>title:"Meeting notes"</kbd> <kbd>type:md</kbd> <kbd>after:2026-01-01</kbd> <kbd>before:2027-01-01</kbd></div>
       <footer className="switcher-hints"><span><kbd>↵</kbd> open here</span><span><kbd>⌘↵</kbd> new tab</span><span><kbd>⌥↵</kbd> new window</span>{firstClosed >= 0 && <span><kbd>⌘⇧T</kbd> reopen</span>}<span className="hint-status" title={status?.error || ''}>{meaning}</span></footer>
     </div>
   </div>;

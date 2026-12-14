@@ -5,7 +5,8 @@ import { createPortal } from 'react-dom';
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
 import { BubbleMenu } from '@tiptap/react/menus';
 import { Bold, Italic, Highlighter, Strikethrough, Underline, Link2, Code2, Braces, Eraser, Copy, ListTodo, List, ListOrdered, Type, Quote, Check, X } from 'lucide-react';
-import { richExtensions } from './rich-extensions.mjs';
+import { richMatches } from '../find.mjs';
+import { findKey, richExtensions } from './rich-extensions.mjs';
 import { formattingActions, shortcutHint } from './rich-shortcuts.mjs';
 import { editableLink } from './app-links.mjs';
 import './rich-text.css';
@@ -101,6 +102,17 @@ const RichText = forwardRef(function RichText({ body, visible, onChange, onOpenL
   useImperativeHandle(ref, () => ({
     focus: (where = 'end') => editor?.commands.focus(where),
     text: () => editor?.getText(),
+    find: (query, exact) => editor ? richMatches(editor.state.doc, query, exact) : [],
+    highlight: (ranges, active) => {
+      if (!editor || editor.isDestroyed) return;
+      editor.view.dispatch(editor.state.tr.setMeta(findKey, { ranges, active }).setMeta('addToHistory', false));
+      editor.view.dom.querySelector('.match.current')?.scrollIntoView({ block: 'nearest' });
+    },
+    replace: (ranges, replacement) => {
+      const tr = editor.state.tr;
+      for (const { from, to } of [...ranges].reverse()) tr.insertText(replacement, from, to);
+      editor.view.dispatch(tr);
+    },
     isEmpty: () => editor?.isEmpty ?? true,
   }), [editor]);
   const run = command => { command(editor.chain().focus()).run(); setMenu(null); };

@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "tauri": "tauri",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:ui": "npm run build && node tests/webkit.cjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.10.1",
@@ -30,6 +31,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.10.1",
     "@vitejs/plugin-react": "^5.0.0",
+    "playwright": "^1.65.2",
     "vite": "^7.0.0"
   },
   "license": "BUSL-1.1"
