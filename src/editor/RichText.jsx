@@ -3,6 +3,7 @@
 import React, { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
+import { Selection } from '@tiptap/pm/state';
 import { BubbleMenu } from '@tiptap/react/menus';
 import { Bold, Italic, Highlighter, Strikethrough, Underline, Link2, Code2, Braces, Eraser, Copy, ListTodo, List, ListOrdered, Type, Quote, Check, X } from 'lucide-react';
 import { richMatches } from '../find.mjs';
@@ -100,7 +101,17 @@ const RichText = forwardRef(function RichText({ body, visible, onChange, onOpenL
   }, [menu, linkRequest, visible, editor]);
   useEffect(() => { editor?.commands.setMeta('txt-formatting', 'updatePosition'); }, [linkError, editor]);
   useImperativeHandle(ref, () => ({
-    focus: (where = 'end') => editor?.commands.focus(where),
+    focus: (where = 'end') => {
+      if (!editor || editor.isDestroyed) return;
+      // App already waits for the tab to mount. Tiptap's focus command
+      // schedules another frame, which can steal focus from a new Find input.
+      const view = editor.view;
+      const tr = view.state.tr;
+      if (where === 'end') tr.setSelection(Selection.atEnd(tr.doc));
+      if (where === 'start') tr.setSelection(Selection.atStart(tr.doc));
+      view.focus();
+      view.dispatch(tr.scrollIntoView());
+    },
     text: () => editor?.getText(),
     find: (query, exact) => editor ? richMatches(editor.state.doc, query, exact) : [],
     highlight: (ranges, active) => {

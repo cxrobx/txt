@@ -111,6 +111,7 @@ const path = require('node:path');
     await menu('replace');
     await search.fill('original');
     await page.locator('.rich-body .match.current').waitFor();
+    assert(await search.evaluate((el) => document.activeElement === el));
     await replacement.fill('New');
     await button('Replace all').click();
     assert.equal(await body.innerText(), 'New Alpha');
@@ -181,7 +182,12 @@ const path = require('node:path');
     await page.setViewportSize({ width: 620, height: 680 });
     await page.goto('http://txt.test/index.html?note=Alpha');
     await body.waitFor();
-    await body.fill('new value');
+    // Tiptap sets the initial caret on its first frame. Wait for focus
+    // before selecting text so that initial placement can't undo the selection.
+    await page.waitForFunction(() => document.activeElement.matches('.rich-body'));
+    await page.keyboard.press('Meta+a');
+    await page.keyboard.insertText('new value');
+    assert.equal(await body.innerText(), 'new value');
     await page.evaluate(() => (window.fail = true));
     await menu('new-tab');
     await page.getByRole('button', { name: 'All tabs' }).click();

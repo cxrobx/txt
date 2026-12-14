@@ -124,7 +124,7 @@ export default function App() {
     activeRef.current = key;
     setActiveKey(key);
     requestAnimationFrame(() => {
-      if (activeRef.current === key && !document.querySelector('.find-bar input:focus, .switcher, dialog[open]')) {
+      if (activeRef.current === key && !document.querySelector('.find-bar input:focus, .note:not([hidden]) :focus, .switcher, dialog[open]')) {
         editors.current[key]?.focus?.(where);
       }
     });
