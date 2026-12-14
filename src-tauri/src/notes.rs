@@ -3,6 +3,8 @@
 //! its id and title live in the app's index file instead. Ids are stable across
 //! title changes, which is what `txt://note/<id>` links rely on.
 
+mod management;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -20,6 +22,8 @@ struct Index {
     /// Keyed by file name. Only notes that cannot hold their own id are here.
     #[serde(default)]
     files: HashMap<String, Entry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    created: HashMap<String, u64>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -42,6 +46,7 @@ pub struct NoteMeta {
     /// "derived" (the first line, until something better exists).
     pub title_source: String,
     pub modified: u64,
+    pub created: u64,
     /// Content and title, independent of the display timestamp's resolution.
     pub revision: String,
     pub preview: String,
@@ -67,6 +72,7 @@ pub struct Store {
     index_path: PathBuf,
     pub library: crate::library::Library,
     history_failed: AtomicBool,
+    undo: Mutex<HashMap<String, management::Receipt>>,
     cache: Mutex<HashMap<String, Cached>>,
 }
 
@@ -107,7 +113,7 @@ impl Store {
         let _ = fs::create_dir_all(&dir);
         let _ = fs::create_dir_all(&support);
         let index_path = support.join("index.json");
-        Store { dir, index_path, history_failed: AtomicBool::new(false), library: crate::library::Library::new(&support), cache: Mutex::default() }
+        Store { dir, index_path, undo: Mutex::default(), history_failed: AtomicBool::new(false), library: crate::library::Library::new(&support), cache: Mutex::default() }
     }
 
     fn index(&self) -> Result<LockedIndex, String> {
@@ -203,7 +209,13 @@ impl Store {
         };
 
         let preview = preview(body, title_source == "derived");
+        let created = index.created.get(&id).copied().unwrap_or_else(|| {
+            fs::metadata(path).and_then(|m| m.created()).ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(modified, |t| t.as_millis() as u64)
+        });
         let meta = NoteMeta {
+            created,
             id,
             file: file.into(),
             path: path.to_string_lossy().into_owned(),
@@ -355,7 +367,7 @@ impl Store {
         if meta.revision != expected {
             return Err("conflict: the note changed on disk since it was opened".into());
         }
-        if body.is_none() && meta.title_source == "manual" {
+        if auto && body.is_none() && meta.title_source == "manual" {
             return Err("the note has a title of its own".into());
         }
         self.before_change(&meta, &doc.body);
@@ -387,7 +399,10 @@ impl Store {
             body.to_string()
         };
         let replacement = (contents != raw).then(|| staged(path, &contents)).transpose().map_err(|e| e.to_string())?;
-        if title_changed {
+        // Atomic replacement creates a new inode. Keep the original birth time.
+        let record_birth = replacement.is_some() && !index.created.contains_key(id);
+        if record_birth { index.created.insert(id.into(), meta.created); }
+        if title_changed || record_birth {
             if fs::read(path).map_err(|e| e.to_string())? != raw.as_bytes() {
                 return Err("conflict: the file changed during save".into());
             }
@@ -408,6 +423,10 @@ impl Store {
     /// Publish the first body and title together. Recovery copies retain the
     /// original format, including plain text without front matter.
     pub fn create(&self, name: Option<String>, body: &str, kind: &str) -> Result<NoteDoc, String> {
+        self.create_with_fields(name, body, kind, vec![])
+    }
+
+    fn create_with_fields(&self, name: Option<String>, body: &str, kind: &str, other: Vec<String>) -> Result<NoteDoc, String> {
         if !KINDS.contains(&kind) {
             return Err("Unsupported note type".into());
         }
@@ -415,7 +434,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let title = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let stem = title.as_deref().map(sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Untitled-{}", id.to_uppercase()));
-        let fm = FrontMatter { id: Some(id.clone()), title, auto_title: false, other: vec![] };
+        let fm = FrontMatter { id: Some(id.clone()), title, auto_title: false, other };
         let contents = if kind == "md" { join_front_matter(&fm, body) } else { body.to_string() };
         for n in 1.. {
             let file = if n == 1 { format!("{stem}.{kind}") } else { format!("{stem} {n}.{kind}") };
@@ -438,30 +457,6 @@ impl Store {
             }
         }
         unreachable!()
-    }
-
-    /// Moves the file to the macOS Trash, where Finder can put it back.
-    pub fn trash(&self, id: &str, expected: &str) -> Result<(), String> {
-        let trash = dirs::home_dir().ok_or("No home folder")?.join(".Trash");
-        self.trash_into(id, expected, &trash)
-    }
-
-    fn trash_into(&self, id: &str, expected: &str, trash: &Path) -> Result<(), String> {
-        let mut locked = self.index()?;
-        let doc = self.find(&mut locked.index, id)?;
-        if doc.meta.revision != expected {
-            return Err("conflict: the file changed before it could be moved to Trash".into());
-        }
-        self.before_change(&doc.meta, &doc.body);
-        let path = PathBuf::from(doc.meta.path);
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let mut dest = trash.join(&name);
-        let mut n = 2;
-        while dest.symlink_metadata().is_ok() {
-            dest = trash.join(format!("{n} {name}"));
-            n += 1;
-        }
-        fs::rename(path, &dest).map_err(|e| e.to_string())
     }
 }
 

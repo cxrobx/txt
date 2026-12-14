@@ -11,6 +11,8 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
 
+static CLOSING: AtomicBool = AtomicBool::new(false);
+pub fn quitting() -> bool { CLOSING.load(Ordering::SeqCst) }
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The version already installed and waiting for a restart.
 static READY: Mutex<Option<String>> = Mutex::new(None);
@@ -84,7 +86,6 @@ fn ask_restart(app: &AppHandle, version: &str) {
 /// A webview can veto close, e.g. when a note has conflicting edits.
 /// Never force a quit or restart on timeout.
 pub fn close_then_exit(app: AppHandle, restart: bool) {
-    static CLOSING: AtomicBool = AtomicBool::new(false);
     if CLOSING.swap(true, Ordering::SeqCst) {
         return;
     }

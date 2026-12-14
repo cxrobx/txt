@@ -112,6 +112,13 @@ const RichText = forwardRef(function RichText({ body, visible, onChange, onOpenL
       view.focus();
       view.dispatch(tr.scrollIntoView());
     },
+    cursor: () => editor?.state.selection.head,
+    restoreCursor: pos => {
+      if (!editor || editor.isDestroyed) return;
+      const tr = editor.state.tr;
+      const point = tr.doc.resolve(Math.min(pos, tr.doc.content.size));
+      editor.view.dispatch(tr.setSelection(Selection.near(point)));
+    },
     text: () => editor?.getText(),
     find: (query, exact) => editor ? richMatches(editor.state.doc, query, exact) : [],
     highlight: (ranges, active, reveal) => {

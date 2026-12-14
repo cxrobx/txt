@@ -45,6 +45,7 @@ schemars = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "net", "signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace", "NSRunningApplication", "libc"] }
 
 # Never strip proc-macros (or build scripts). On macOS 27 a stripped

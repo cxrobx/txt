@@ -106,19 +106,20 @@ async fn save_note(
 }
 
 #[tauri::command]
-async fn trash_note(app: AppHandle, window: WebviewWindow, store: tauri::State<'_, Store>, id: String, expected_revision: String) -> Result<(), String> {
-    store.trash(&id, &expected_revision)?;
+async fn trash_note(app: AppHandle, window: WebviewWindow, store: tauri::State<'_, Store>, id: String, expected_revision: String) -> Result<Option<String>, String> {
+    if store.library.pending_elsewhere(&id, window.label()) {
+        return Err("Save or resolve edits in the other window before moving this note to Trash.".into());
+    }
+    let receipt = store.trash(&id, &expected_revision)?;
     // The file has moved. A sidecar error must not turn that into a failed move.
     if app.state::<closed::ClosedList>().forget(&id) {
         let _ = app.emit("closed-changed", ());
     }
-    if store.library.pin(&id, false).is_ok() {
-        let _ = app.emit("pins-changed", ());
-    }
+    let _ = app.emit("pins-changed", ());
     let _ = app.emit("notes-changed", Changed {
         id, by: window.label().into(), trashed_revision: Some(expected_revision),
     });
-    Ok(())
+    Ok(receipt)
 }
 
 #[tauri::command]
@@ -150,8 +151,11 @@ fn set_appearance(app: AppHandle, choice: String) {
 }
 
 #[tauri::command]
-async fn search_keyword(store: tauri::State<'_, Store>, query: String) -> Result<Vec<KeywordHit>, String> {
-    store.keyword_search(&query, 60)
+async fn search_keyword(store: tauri::State<'_, Store>, query: String, allowed: Option<std::collections::HashSet<String>>) -> Result<Vec<KeywordHit>, String> {
+    let Some(ids) = allowed else { return store.keyword_search(&query, 60); };
+    // Apply the collection before truncating to the visible result limit.
+    Ok(store.keyword_search(&query, usize::MAX)?.into_iter()
+        .filter(|hit| ids.contains(&hit.note.id)).take(60).collect())
 }
 
 /// Can take a few seconds when the model has to load; the switcher shows
@@ -433,6 +437,8 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &item("backlinks", "Backlinks…", "CmdOrCtrl+Shift+B")?,
             &item("copy-link", "Copy Link to Note", "CmdOrCtrl+Shift+C")?,
             &item("reveal", "Show in Finder", "CmdOrCtrl+Shift+R")?,
+            &item("rename", "Rename Note…", "CmdOrCtrl+R")?,
+            &item("duplicate", "Duplicate Note", "CmdOrCtrl+D")?,
             &item("trash", "Move to Trash", "CmdOrCtrl+Backspace")?,
         ],
     )?;
@@ -544,7 +550,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::history_unavailable, commands::versions, commands::snapshot, commands::restore_version, commands::pins, commands::set_pin,
+            commands::undo_trash, commands::duplicate_note, commands::rename_note, commands::export_notes, commands::history_unavailable, commands::versions, commands::snapshot, commands::restore_version, commands::pins, commands::set_pin,
             commands::backlinks, commands::recovery, commands::checkpoint, commands::show_settings, commands::quick_capture,
             preferences::preferences, preferences::save_preferences, list_notes, read_note, create_note, save_note, trash_note, open_window, open_external, copy_text, reveal, search_keyword, search_semantic, embed_status, flush_embeddings, closed_notes, record_closed, forget_closed, set_appearance])
         .setup(|app| {

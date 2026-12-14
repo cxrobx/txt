@@ -10,6 +10,7 @@ import LibraryDialog from './LibraryDialog.jsx';
 import RichText from './editor/RichText.jsx';
 import { parseAppLink } from './editor/app-links.mjs';
 import Switcher from './Switcher.jsx';
+import { noteItems, useMenu, Rename, Stats } from './NoteActions.jsx';
 import TabBar from './TabBar.jsx';
 import { createSaver } from './saving.mjs';
 import { derivedTitle } from './titles.mjs';
@@ -26,7 +27,7 @@ const api = {
   openExternal: target => invoke('open_external', { target }),
   copy: text => invoke('copy_text', { text }),
   reveal: id => invoke('reveal', { id }),
-  searchKeyword: query => invoke('search_keyword', { query }),
+  searchKeyword: (query, allowed) => invoke('search_keyword', { query, allowed }),
   searchSemantic: query => invoke('search_semantic', { query }),
   embedStatus: () => invoke('embed_status'),
   flushEmbeddings: () => invoke('flush_embeddings'),
@@ -35,11 +36,11 @@ const api = {
   forgetClosed: id => invoke('forget_closed', { id }),
   setAppearance: choice => invoke('set_appearance', { choice }),
 };
-const wordSegments = new Intl.Segmenter(undefined, { granularity: 'word' });
+
 let nextKey = 1;
 
 function tabFromDoc(doc) {
-  return { key: nextKey++, id: doc.id, kind: doc.kind, title: doc.title, titleSource: doc.title_source, body: doc.body, savedBody: doc.body, savedTitle: doc.title, savedTitleSource: doc.title_source, revision: doc.revision, modified: doc.modified, loadKey: 0, status: 'saved' };
+  return { key: nextKey++, id: doc.id, kind: doc.kind, title: doc.title, titleSource: doc.title_source, body: doc.body, savedBody: doc.body, savedTitle: doc.title, savedTitleSource: doc.title_source, revision: doc.revision, created: doc.created, modified: doc.modified, loadKey: 0, status: 'saved' };
 }
 function draftTab(name) {
   return { key: nextKey++, id: null, name: name || null, kind: 'md', title: name || '', titleSource: name ? 'manual' : 'derived', body: '', savedBody: '', modified: null, loadKey: 0, status: 'saved' };
@@ -85,6 +86,13 @@ export default function App() {
   const closing = useRef(false);
   const refreshId = useRef(0);
   const editors = useRef({});
+  const scroller = useRef(null);
+  const positions = useRef({});
+  const reopen = useRef(false);
+  const remember = key => {
+    const cursor = editors.current[key]?.cursor?.();
+    if (cursor != null) positions.current[key] = { cursor, scroll: scroller.current?.scrollTop ?? 0 };
+  };
   const titleInputs = useRef({});
   const deferredTitles = useRef({}); // auto titles that arrived while you were in the title field
 
@@ -102,8 +110,9 @@ export default function App() {
 
   // ── Saving ────────────────────────────────────────────────────────────────
   const saver = useMemo(() => createSaver({ api, get: tabByKey, update, delay: () => delay.current }), []);
-  const checkpoint = useMemo(() => checkpointer(async payload => {
-    await invoke('checkpoint', { payload, preserve: preserve.current });
+  const checkpoint = useMemo(() => checkpointer(async value => {
+    const resume = value?.resume ?? null;
+    await invoke('checkpoint', { payload: resume ? null : value, resume, preserve: preserve.current });
     preserve.current = null;
   }, error => say('Recovery unavailable. ' + error)), [say]);
   const { queue, flush } = saver;
@@ -125,11 +134,24 @@ export default function App() {
 
   // ── Tabs ──────────────────────────────────────────────────────────────────
   const activate = (key, where = null) => {
+    remember(activeRef.current);
     activeRef.current = key;
     setActiveKey(key);
     requestAnimationFrame(() => {
-      if (activeRef.current === key && !document.querySelector('.find-bar input:focus, .note:not([hidden]) :focus, .switcher, dialog[open]')) {
-        editors.current[key]?.focus?.(where);
+      if (activeRef.current !== key) return;
+      const editor = editors.current[key], position = positions.current[key];
+      if (position && where == null && editor?.cursor?.() !== position.cursor) editor?.restoreCursor?.(position.cursor);
+      if (!document.querySelector('.find-bar input:focus, .note:not([hidden]) :focus, .switcher, dialog[open]')) {
+        editor?.focus?.(where);
+      }
+      if (position && where == null && scroller.current) {
+        scroller.current.scrollTop = position.scroll;
+        // WebKit can scroll the caret into view after focus and textarea layout.
+        // Restore the viewport after that pass unless the user already moved on.
+        requestAnimationFrame(() => {
+          if (activeRef.current === key && positions.current[key] === position &&
+              editor?.cursor?.() === position.cursor && scroller.current) scroller.current.scrollTop = position.scroll;
+        });
       }
     });
   };
@@ -190,29 +212,134 @@ export default function App() {
     setNotes(all => all.filter(note => note.id !== id));
     const tab = tabsRef.current.find(t => t.id === id);
     if (!tab || tab.revision !== revision || !saver.clean(tab.key)) return;
-    if (tabsRef.current.length === 1) {
-      setTabs([]);
-      newTab();
-    } else closeTab(tab.key, { record: false });
-  }, [saver, closeTab, newTab]);
+    const all = tabsRef.current, rest = all.filter(t => t.key !== tab.key);
+    setTabs(rest);
+    if (!rest.length) newTab();
+    else if (activeRef.current === tab.key) activate(rest[Math.min(all.indexOf(tab), rest.length - 1)].key);
+  }, [saver, newTab]);
 
-  const trashFromSwitcher = async ({ id, revision }) => {
-    const tab = tabsRef.current.find(t => t.id === id);
-    if (tab && !saver.clean(tab.key)) throw new Error('Save or resolve this note’s edits before moving it to Trash.');
-    try {
-      if (tab && tab.revision !== revision) throw new Error('This note changed. Review it before moving it to Trash.');
-      await api.trash(id, revision);
-    } catch (error) {
-      refreshNotes();
-      if (String(error).startsWith('conflict')) throw new Error('This note changed. Review it before moving it to Trash.');
-      throw error;
+  const [rename, setRename] = useState(null);
+  const [undo, setUndo] = useState([]);
+  const [restoring, setRestoring] = useState(false);
+  const acting = useRef(false);
+  const tabMenu = useMenu(say);
+  const switchCommands = useRef(null);
+
+  useEffect(() => {
+    if (!undo.length || restoring) return;
+    const timer = setTimeout(() => setUndo([]), 12000);
+    return () => clearTimeout(timer);
+  }, [undo, restoring]);
+  const restoreTrash = async () => {
+    if (restoring) return;
+    setRestoring(true);
+    const remaining = [];
+    let error;
+    for (const token of undo) {
+      try {
+        if (!await invoke('undo_trash', { token })) error = 'Note restored, but its pin could not be restored.';
+      } catch (e) { remaining.push(token); error = String(e); }
     }
-    removeTrashed(id, revision);
-    say('Moved to Trash');
+    setRestoring(false);
+    setUndo(remaining);
+    refreshNotes();
+    document.querySelector('.switcher-input')?.focus();
+    say(error || (undo.length === 1 ? 'Note restored' : 'Notes restored'));
   };
 
-  const closeOthers = async () => {
-    const keep = activeRef.current, others = tabsRef.current.filter(t => t.key !== keep);
+  const checkSaved = note => {
+    const tab = tabsRef.current.find(t => t.id === note.id);
+    if (tab && !saver.clean(tab.key)) throw new Error('Save or resolve this note’s edits first.');
+    if (tab && tab.revision !== note.revision) throw new Error('This note changed. Review it first.');
+  };
+
+  const manage = async (mode, selected) => {
+    if (!selected.length || acting.current || restoring) return;
+    const [note] = selected;
+    const ids = selected.map(n => n.id);
+    const receipts = [], removed = [];
+    acting.current = true;
+    try {
+      if (mode === 'copy-link') { await api.copy('txt://note/' + note.id); say('Link copied'); return; }
+      if (mode === 'reveal') return await api.reveal(note.id);
+      if (mode === 'pin' || mode === 'unpin') {
+        for (const id of ids) await invoke('set_pin', { id, pinned: mode === 'pin' });
+        return;
+      }
+      selected.forEach(checkSaved);
+      if (mode === 'rename') { setRename(note); return; }
+      if (mode === 'duplicate') {
+        const id = await invoke('duplicate_note', { id: note.id, expectedRevision: note.revision });
+        setSwitcher(false);
+        return await openNote(id, 'tab');
+      }
+      if (mode === 'export') {
+        const count = await invoke('export_notes', { ids });
+        if (count) say('Exported ' + count + (count === 1 ? ' note' : ' notes'));
+        return;
+      }
+      if (mode !== 'trash') return;
+      for (const target of selected) {
+        checkSaved(target);
+        const token = await api.trash(target.id, target.revision);
+        if (token) receipts.push(token);
+        removed.push(target.id);
+        removeTrashed(target.id, target.revision);
+      }
+      return removed;
+    } catch (error) {
+      refreshNotes();
+      const message = String(error).startsWith('conflict') ? 'This note changed. Review it before continuing.' : error.message || String(error);
+      throw new Error((removed.length ? 'Moved ' + removed.length + ' of ' + ids.length + ' to Trash. ' : '') + message);
+    } finally {
+      acting.current = false;
+      if (receipts.length) setUndo(prev => [...prev, ...receipts]);
+      else if (removed.length) say('Moved to Trash');
+    }
+  };
+
+  const renameNote = async title => {
+    checkSaved(rename);
+    const meta = await invoke('rename_note', { id: rename.id, title, expectedRevision: rename.revision });
+    const tab = tabsRef.current.find(t => t.id === rename.id);
+    if (tab && tab.revision === rename.revision && saver.clean(tab.key)) {
+      update(tab.key, { title: meta.title, savedTitle: meta.title, titleSource: meta.title_source,
+        savedTitleSource: meta.title_source, revision: meta.revision, modified: meta.modified });
+    }
+    refreshNotes();
+  };
+
+  const tabAction = async (mode, key) => {
+    if (mode === 'close') return closeTab(key);
+    if (mode === 'others' || mode === 'right') return closeOthers(key, mode === 'right');
+    const tab = await ensureSaved(key);
+    if (!tab) return;
+    if (mode === 'move') {
+      await api.openWindow(tab.id);
+      if (tabByKey(key)?.id === tab.id && saver.clean(key)) await closeTab(key, { record: false });
+      return;
+    }
+    return manage(mode, [tab]);
+  };
+  const showTabMenu = (event, tab) => {
+    const all = tabsRef.current;
+    tabMenu(event, [
+      ['Close Tab', 'close'], ['Close Other Tabs', 'others', all.length > 1],
+      ['Close Tabs to the Right', 'right', all.at(-1)?.key !== tab.key],
+      ...(tab.id ? [['Move to New Window', 'move'], null, ...noteItems([tab], pins)] : []),
+    ], mode => {
+      const current = tabByKey(tab.key);
+      if (mode === 'trash' && (!current || current.id !== tab.id || current.revision !== tab.revision ||
+        current.body !== tab.body || current.title !== tab.title)) {
+        return say('This note changed. Review it before moving it to Trash.');
+      }
+      return tabAction(mode, tab.key);
+    });
+  };
+
+  const closeOthers = async (keep = activeRef.current, right = false) => {
+    const all = tabsRef.current;
+    const others = right ? all.slice(all.findIndex(t => t.key === keep) + 1) : all.filter(t => t.key !== keep);
     await Promise.all(others.map(t => flush(t.key)));
     const keys = others.map(t => t.key);
     if (!tabByKey(keep) || !canLeave(keys)) return;
@@ -266,7 +393,7 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     const refreshPins = () => invoke('pins').then(ids => setPins(ids || [])).catch(e => say(String(e)));
-    const apply = value => { setPrefs(value); delay.current = value?.editor?.delay ?? 600; };
+    const apply = value => { setPrefs(value); reopen.current = !!value?.editor?.reopen; delay.current = value?.editor?.delay ?? 600; };
     const offHistory = listen('history-unavailable', event => setHistoryUnavailable(event.payload));
     invoke('history_unavailable').then(setHistoryUnavailable).catch(() => {});
     const offPins = listen('pins-changed', refreshPins);
@@ -280,10 +407,13 @@ export default function App() {
         const restored = payload != null && await restoreWindow(payload, api.read, tabFromDoc, draftTab);
         if (restored && restored.tabs.length) {
           ready.current = true;
-          setTabs(restored.tabs.map(({ work, ...tab }) => tab));
+          setTabs(restored.tabs.map(({ work, position, ...tab }) => {
+            if (position) positions.current[tab.key] = position;
+            return tab;
+          }));
           for (const tab of restored.tabs) if (tab.work) queue(tab.key, tab.work);
           activate(restored.active);
-          say('Restored tabs after an unexpected exit');
+          if (!restored.resume) say('Restored tabs after an unexpected exit');
           return;
         }
       } catch (error) {
@@ -302,6 +432,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const keys = new Set(tabs.map(t => String(t.key)));
+    for (const key of Object.keys(positions.current)) if (!keys.has(key)) delete positions.current[key];
     if (ready.current && !closing.current && tabs.length) checkpoint(snapshotWindow(tabs, activeKey));
   }, [tabs, activeKey, checkpoint]);
 
@@ -346,19 +478,9 @@ export default function App() {
     'prev-tab': () => cycle(-1),
     'copy-link': async () => { const tab = await ensureSaved(activeRef.current); if (tab) { await api.copy(`txt://note/${tab.id}`); say('Link copied'); } },
     reveal: async () => { const tab = await ensureSaved(activeRef.current); if (tab) await api.reveal(tab.id); },
-    trash: async () => {
-      const key = activeRef.current;
-      await flush(key);
-      const tab = tabByKey(key);
-      if (!tab || !canLeave([key]) || tab.status === 'error') return;
-      if (tab.id) {
-        try { await api.trash(tab.id, tab.revision); say('Moved to Trash'); }
-        catch (error) { return say(String(error)); }
-      }
-      // Edits made while Trash was pending must stay available for recovery.
-      if (!saver.clean(key)) return;
-      closeTab(key, { record: false });
-    },
+    rename: () => tabAction('rename', activeRef.current),
+    duplicate: () => tabAction('duplicate', activeRef.current),
+    trash: () => tabAction('trash', activeRef.current),
     'reopen-closed': () => reopenClosed(),
   };
   useEffect(() => {
@@ -367,7 +489,7 @@ export default function App() {
       const modal = document.querySelector('dialog[open]');
       if (modal && (modal.getAttribute('aria-busy') === 'true' || !modal.classList.contains('library-dialog')
         || !['history', 'backlinks'].includes(event.payload))) return;
-      if (switcherOpen.current) return;
+      if (switcherOpen.current) return switchCommands.current?.(event.payload);
       return Promise.resolve(handlers.current[event.payload]?.()).catch(error => say(String(error)));
     }, { target: { kind: 'WebviewWindow', label: appWindow.label } });
     const offChanged = listen('notes-changed', async ({ payload }) => {
@@ -383,7 +505,7 @@ export default function App() {
           const current = tabByKey(tab.key);
           // Checked again: you may have typed while the file was being read.
           if (!clean(current) || current.revision !== tab.revision || doc.revision === current.revision) continue;
-          const version = { modified: doc.modified, revision: doc.revision, savedTitle: doc.title, savedTitleSource: doc.title_source };
+          const version = { created: doc.created, modified: doc.modified, revision: doc.revision, savedTitle: doc.title, savedTitleSource: doc.title_source };
           // An auto title changes only the front matter: keep the editor (and
           // its caret and undo history) when the text is what's on screen.
           // Nor does it land in a title field you're in: it waits until you leave.
@@ -407,7 +529,11 @@ export default function App() {
         if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
         await api.flushEmbeddings().catch(() => {});
         if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
-        if (ready.current) await checkpoint(null);
+        if (ready.current) {
+          remember(activeRef.current);
+          const resume = reopen.current && !quick && snapshotWindow(tabsRef.current, activeRef.current, positions.current);
+          await checkpoint(resume ? { resume } : null);
+        }
         if (!canLeave(tabsRef.current.map(t => t.key))) return event.preventDefault();
         recordClosed(tabsRef.current);
         accepted = true;
@@ -452,18 +578,6 @@ export default function App() {
 
   const openIds = useMemo(() => new Set(tabs.map(t => t.id).filter(Boolean)), [tabs]);
   const active = tabs.find(t => t.key === activeKey);
-  const [wordCount, setWordCount] = useState(null);
-  useEffect(() => {
-    if (!active) return;
-    const timer = setTimeout(() => {
-      const text = editors.current[active.key]?.text?.() ?? active.body;
-      let count = 0;
-      for (const part of wordSegments.segment(text)) if (part.isWordLike) count++;
-      setWordCount({ key: active.key, count });
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [active?.key, active?.body]);
-
   const style = prefs?.editor;
   const pinned = pins.includes(active?.id);
   const action = name => { setTools(false); Promise.resolve(handlers.current[name]?.()).catch(e => say(String(e))); };
@@ -472,7 +586,7 @@ export default function App() {
     '--editor-size': style.size + 'px', '--editor-width': style.width + 'px',
   }}>
     <TabBar tabs={tabs} activeKey={activeKey} label={tabLabel} onActivate={activate} onClose={key => closeTab(key)} onNew={() => newTab()}
-      onMove={moveTab} onCloseOthers={closeOthers}>
+      onMove={moveTab} onCloseOthers={closeOthers} onMenu={showTabMenu}>
       <div className="bar-spacer" data-tauri-drag-region />
       <div className="note-tools">
         <button className="bar-button" aria-label="Note actions" aria-expanded={tools} title="Note actions" onClick={() => setTools(!tools)}>
@@ -491,7 +605,7 @@ export default function App() {
     </TabBar>
 
     {find && active && <FindBar editor={() => editors.current[activeKey]} tab={active} request={find} close={closeFind}/>}
-    <main className="note-scroll">
+    <main className="note-scroll" ref={scroller}>
       {tabs.map(tab => <article key={tab.key} className="note" hidden={tab.key !== activeKey}>
         {tab.status === 'recovered' && <div className="banner" role="alert">
           <span>Recovered unsaved edits. Review them before saving.</span>
@@ -522,7 +636,7 @@ export default function App() {
         {historyUnavailable && <span role="alert" title="Notes still save to disk. Some versions may be missing.">History unavailable</span>}
         {quick && <button className="capture-done" onClick={() => appWindow.close()}>Done ⌘↵</button>}
         <span role="status">{{ recovered: 'Recovered', saved: active.id ? 'Saved' : 'New note', dirty: 'Edited', conflict: 'Not saved', error: 'Not saved' }[active.status]}</span>
-        {wordCount?.key === active.key && wordCount.count > 0 && <span>{wordCount.count.toLocaleString()} {wordCount.count === 1 ? 'word' : 'words'}</span>}
+        <Stats key={active.key} tab={active} editor={() => editors.current[active.key]}/>
         <span>{active.kind === 'txt' ? 'Plain text' : 'Markdown'}</span>
       </>}
     </footer>
@@ -544,10 +658,18 @@ export default function App() {
         setDialog(null);
         say('Version restored');
       }}/>}
-    {switcher && <Switcher onTrash={trashFromSwitcher} pins={pins} meaningEnabled={prefs?.meaning === true} notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.(null)); }}
+    {rename && <Rename note={rename} onSave={renameNote} onClose={() => {
+      setRename(null);
+      requestAnimationFrame(() => document.querySelector('.switcher-input')?.focus());
+    }}/>}
+    {switcher && <Switcher commands={switchCommands} onAction={manage} pins={pins} meaningEnabled={prefs?.meaning === true} notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.(null)); }}
       onPick={(id, mode) => { setSwitcher(false); openNote(id, mode); }}
       onCreate={name => { setSwitcher(false); newTab(name); }} />}
-    {toast && <div className="toast" role="status">{toast}</div>}
+    {undo.length > 0 && <div className="toast undo" role="status">
+      {undo.length === 1 ? 'Moved to Trash' : undo.length + ' notes moved to Trash'}
+      <button disabled={restoring} onClick={restoreTrash}>Undo</button>
+    </div>}
+    {toast && <div className="toast" style={undo.length ? { bottom: 64 } : undefined} role="status">{toast}</div>}
   </div>;
 }
 
@@ -568,7 +690,14 @@ const PlainText = React.forwardRef(function PlainText({ body, onChange, font, si
   const [marks, setMarks] = useState(null);
   const mirror = useRef(null);
   useEffect(() => { if (marks?.reveal) mirror.current?.querySelector('.current')?.scrollIntoView({ block: 'nearest' }); }, [marks]);
-  const fit = () => { const el = area.current; if (el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; } };
+  const fit = () => {
+    const el = area.current;
+    if (!el || !el.clientWidth) return;
+    const parent = el.closest('.note-scroll'), top = parent.scrollTop;
+    el.style.height = 'auto';
+    el.style.height = el.scrollHeight + 'px';
+    if (top) parent.scrollTop = top;
+  };
   React.useLayoutEffect(() => { if (visible) fit(); }, [font, size, visible]);
   const ending = useRef(body.match(/\r\n|\r|\n/)?.[0] || '\n');
   useEffect(() => {
@@ -585,6 +714,8 @@ const PlainText = React.forwardRef(function PlainText({ body, onChange, font, si
     return () => observer.disconnect();
   }, []);
   React.useImperativeHandle(ref, () => ({
+    cursor: () => area.current?.selectionStart,
+    restoreCursor: pos => area.current?.setSelectionRange(pos, pos),
     find: (query, exact) => matches(area.current.value, query, exact),
     highlight: (ranges, active, reveal) => { if (area.current) setMarks(ranges.length ? { ranges, active, reveal, text: area.current.value } : null); },
     replace: (ranges, replacement) => {

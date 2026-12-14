@@ -22,13 +22,24 @@ Source available under the [Business Source License 1.1](LICENSE): free for pers
 
 ## Note tools
 
-Open **Note actions** (… or the pin icon) in the tab bar, or use the shortcuts below.
+Right-click a saved note in ⌘P or on its tab to rename or duplicate it, change its pin, copy its link, show it in Finder, export it or move it to Trash. Renaming changes the displayed title and keeps the filename and link. Duplicating creates a separate file and link. The tab menu also lets you move a note into a new window, close other tabs or close everything to its right.
+
+In ⌘P, the **All** menu filters notes by Pinned, Today, Yesterday, This Week or Untitled. Date collections use the last modification time in your local calendar. The filters also apply to searches.
+
+- **Preview** a saved note with Space while browsing. After typing a query, use the arrow keys then Space, or press ⌥Space directly. Use ↑ and ↓ to preview nearby results. Escape dismisses the preview.
+- **Select several notes** with ⌘-click. Use ⇧-click or ⇧↑ and ⇧↓ to select a range. The selection bar offers pin, unpin, export and Trash. Multiple deletions require confirmation.
+- **Export** writes the original Markdown or plain-text files into a new folder inside the folder you choose. Pins, history and plain-text display titles live separately in txt’s support folder.
+- **Undo** is available for 12 seconds after moving notes to the macOS Trash. Consecutive moves during that interval are grouped. Undo restores the original file and pin, and refuses to overwrite an existing filename or note ID. After the notification disappears, you can still recover the files from Trash in Finder.
+- **Note statistics** appear when you click the word count. Reading time uses 200 words per minute. The creation date starts with the file’s available creation timestamp and is preserved across future saves in txt.
 
 | Shortcut | Action |
 | --- | --- |
 | ⌃⌥⌘N | Quick Capture opens a floating note while txt is running. ⌘Return, Done or Escape saves and closes it. A blank capture leaves no file. |
 | ⌘, | Settings changes the body font, text size, maximum width, autosave delay (150–5000 ms), models and Quick Capture shortcut. Pick N, J, Space or Off. |
 | ⌘F or ⌥⌘F | Find or replace literal text in the active note. Use ⌘G and ⇧⌘G for next and previous. Match case is optional. In Markdown, find searches visible text within each paragraph, including text across inline formatting. |
+| ⌘R | Rename the active note or the selected search result. |
+| ⌘D | Duplicate the note in a new tab. |
+| ⌘Delete | Move the active note or selected results to Trash. |
 | ⇧⌘P | Pin or unpin the current note in ⌘P. |
 | ⇧⌘B | Show other saved notes linking here. Use ⇧⌘C to copy a link. |
 | ⇧⌘H | Preview older versions, open a separate copy or restore the original. Restoring also records the version you replace. |
@@ -39,7 +50,9 @@ In ⌘P or the MCP search tool, try `title:"project plan" type:md "next steps" a
 
 txt records the previous title and body before a save, including an auto title or an MCP edit. While running, it also watches the folder about once a second. Edits from other tools between scans can be missed. History starts when this version first sees a note. It keeps up to 50 snapshots per note including the latest observed version. If you see **History unavailable**, note files still save and reload. Some revisions may be missing. The app retries history automatically.
 
-After an unexpected exit, txt reopens the tabs from its last completed checkpoint. Review recovered edits before saving. If the file also changed, you can save a copy or choose which version to keep. That choice stays open across restarts. For a recovered draft with no original file, choose **Discard draft…** and confirm to remove it without creating a note. Cleanly closed windows clear their checkpoints. The last keystrokes before a crash may be missing.
+Turn on **Settings → Reopen tabs after quitting** to restore open windows, tabs, the active note, cursor and scroll positions after Quit or an update restart. The setting defaults to off. Closing a window individually still clears it. Quick Capture stays separate.
+
+After an unexpected exit, txt reopens the tabs from its last completed checkpoint. Review recovered edits before saving. If the file also changed, you can save a copy or choose which version to keep. That choice stays open across restarts. For a recovered draft with no original file, choose **Discard draft…** and confirm to remove it without creating a note. The last keystrokes before a crash may be missing.
 
 Pins, checkpoints and history live in `~/Library/Application Support/com.cx.txt/library.db`. This local SQLite file contains readable copies of note text, including history that can remain after you move a note to Trash. Include the support folder in backups if you want to keep this data.
 

@@ -34,6 +34,8 @@ export default function Settings() {
           ['delay', 'Autosave delay', 150, 5000, 50, 'ms']].map(([key, title, min, max, step, unit]) =>
           <label key={key}>{title}<input aria-label={title} type="range" min={min} max={max} step={step} value={editor[key]}
             onChange={e => adjust({ [key]: Number(e.target.value) })}/><output>{editor[key]} {unit}</output></label>)}
+        <label>Reopen tabs after quitting<input type="checkbox" checked={!!editor.reopen}
+          onChange={e => adjust({ reopen: e.target.checked })}/></label>
         <label>Quick Capture<select value={editor.shortcut} onChange={e => { setError(''); change({ editor: { ...editor, shortcut: e.target.value }, shortcut_error: null }); }}>
           {['N','J','Space'].map(k => <option value={k} key={k}>⌃⌥⌘{k}</option>)}<option value="off">Off</option>
         </select></label>

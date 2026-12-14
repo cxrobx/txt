@@ -68,7 +68,13 @@ pub async fn checkpoint(
     window: WebviewWindow,
     payload: Option<String>,
     preserve: Option<String>,
+    resume: Option<String>,
 ) -> Result<(), String> {
+    let payload = if crate::update::quitting() && window.label() != "w-capture" {
+        payload.or(resume)
+    } else {
+        payload
+    };
     store
         .library
         .checkpoint(window.label(), payload, preserve.as_deref())
@@ -83,4 +89,63 @@ pub async fn quick_capture(app: AppHandle) -> Result<(), String> {
     let handle = app.clone();
     app.run_on_main_thread(move || crate::capture(&handle))
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn duplicate_note(
+    app: AppHandle,
+    store: State<'_, Store>,
+    id: String,
+    expected_revision: String,
+) -> Result<String, String> {
+    let copy = store.duplicate(&id, &expected_revision)?;
+    let id = copy.meta.id;
+    app.state::<Index>().touch(&id);
+    crate::changed(&app, &id, "duplicate");
+    Ok(id)
+}
+
+#[tauri::command]
+pub async fn rename_note(
+    app: AppHandle,
+    store: State<'_, Store>,
+    id: String,
+    title: String,
+    expected_revision: String,
+) -> Result<crate::notes::NoteMeta, String> {
+    let note = store.rename_note(&id, title, &expected_revision)?;
+    app.state::<Index>().touch(&id);
+    crate::changed(&app, &id, "rename");
+    Ok(note)
+}
+
+#[tauri::command]
+pub async fn undo_trash(
+    app: AppHandle,
+    store: State<'_, Store>,
+    token: String,
+) -> Result<bool, String> {
+    let (id, pin_restored) = store.undo_trash(&token)?;
+    app.state::<Index>().touch(&id);
+    crate::changed(&app, &id, "undo");
+    let _ = app.emit("pins-changed", ());
+    Ok(pin_restored)
+}
+
+#[tauri::command]
+pub async fn export_notes(
+    app: AppHandle,
+    store: State<'_, Store>,
+    ids: Vec<String>,
+) -> Result<usize, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let Some(folder) = app
+        .dialog()
+        .file()
+        .set_title("Export notes to a new folder in…")
+        .blocking_pick_folder()
+    else {
+        return Ok(0);
+    };
+    store.export(&ids, &folder.into_path().map_err(|e| e.to_string())?)
 }

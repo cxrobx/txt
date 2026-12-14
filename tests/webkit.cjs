@@ -17,10 +17,11 @@ const path = require('node:path');
     );
     await page.addInitScript(() => {
       const events = {};
+      const trashed = new Map();
       const notes = ['Alpha', 'Beta'].map((title, i) => ({
         title,
         title_source: 'manual',
-        body: 'original ' + title,
+        body: 'original ' + title + (location.search.includes('resume') ? '\n\nlong paragraph'.repeat(100) : ''),
         id: title,
         revision: 'r1',
         kind: i ? 'txt' : 'md',
@@ -51,13 +52,39 @@ const path = require('node:path');
             const i = notes.findIndex(note => note.id === a.id);
             if (window.externalChange && i >= 0) Object.assign(notes[i], { title: 'Beta edited', revision: 'r2' });
             if (i < 0 || notes[i].revision !== a.expectedRevision) throw 'conflict: file changed';
-            notes.splice(i, 1);
+            trashed.set(a.id, { note: notes.splice(i, 1)[0], pinned: window.pins?.includes(a.id) });
+            window.pins = (window.pins ?? []).filter(id => id !== a.id);
+            await window.fire('pins-changed');
             await window.fire('notes-changed', { by: 'w-0', id: a.id, trashed_revision: a.expectedRevision });
-            return;
+            return a.id;
           }
+          if (cmd === 'undo_trash') {
+            const { note, pinned } = trashed.get(a.token);
+            notes.push(note);
+            trashed.delete(a.token);
+            if (pinned) window.pins.push(note.id);
+            await window.fire('pins-changed');
+            await window.fire('notes-changed', { by: 'undo', id: note.id });
+            return true;
+          }
+          if (cmd === 'duplicate_note') {
+            const n = notes.find(n => n.id === a.id);
+            if (a.expectedRevision !== n.revision) throw 'conflict';
+            notes.push({ ...n, id: 'new', title: n.title + ' copy' });
+            return 'new';
+          }
+          if (cmd === 'rename_note') {
+            const n = notes.find(n => n.id === a.id);
+            if (a.expectedRevision !== n.revision) throw 'conflict';
+            Object.assign(n, { title: a.title, revision: 'renamed' });
+            return structuredClone(n);
+          }
+          if (cmd === 'export_notes') { window.exported = a.ids; return a.ids.length; }
+          if (cmd === 'open_window') { window.moved = a.note; return; }
           if (cmd === 'pins') return window.pins ?? [];
           if (cmd === 'set_pin') {
-            window.pins = a.pinned ? [a.id] : [];
+            window.pins = (window.pins ?? []).filter(id => id !== a.id);
+            if (a.pinned) window.pins.push(a.id);
             await window.fire('pins-changed');
             return;
           }
@@ -70,7 +97,7 @@ const path = require('node:path');
           if (cmd === 'backlinks') return [notes[1]];
           if (cmd === 'preferences')
             return {
-              editor: { font: 'system', delay: 600, size: 15, width: 720, shortcut: 'N' },
+              editor: { font: 'system', delay: 600, size: 15, width: 720, shortcut: 'N', reopen: location.search.includes('resume') },
               meaning: true,
               titles: true,
               model: 'a',
@@ -82,11 +109,13 @@ const path = require('node:path');
           }
           if (cmd === 'checkpoint') {
             if (a.preserve) window.preserved = a.preserve;
+            if (a.resume) sessionStorage.setItem('resume', a.resume);
             window.draft = a.payload;
             return;
           }
           if (cmd === 'flush_embeddings' && window.pauseClose)
             await new Promise(resolve => { window.finishClose = resolve; });
+          if (cmd === 'recovery' && location.search.includes('resume')) return sessionStorage.getItem('resume');
           if (cmd === 'recovery' && location.search.includes('twice')) {
             return sessionStorage.getItem('conflict') ?? JSON.stringify({
               active: 0,
@@ -152,7 +181,7 @@ const path = require('node:path');
     await menu('save');
     await menu('pin');
     await menu('switch');
-    await page.getByText('Pinned', { exact: true }).waitFor();
+    await page.locator('.switcher-section', { hasText: 'Pinned' }).waitFor();
     assert.equal(await page.locator('.switcher-row').count(), 2);
     await input.fill('type:md');
     await page.getByText('No matching notes.').waitFor();
@@ -234,7 +263,9 @@ const path = require('node:path');
     await page.getByLabel('Automatic titles model').fill('');
     await page.getByLabel('Automatic titles', { exact: true }).uncheck();
     await page.getByLabel('Body font').selectOption('mono');
+    await page.getByLabel('Reopen tabs after quitting').check();
     await button('Save settings').click();
+    assert.equal(await page.evaluate(() => window.newSettings.editor.reopen), true);
     assert.equal(await page.evaluate(() => window.newSettings.editor.font), 'mono');
     assert.equal(await page.evaluate(() => window.newSettings.titles), false);
     await page.goto('http://txt.test/index.html?capture=1');
@@ -315,6 +346,12 @@ const path = require('node:path');
     await beta.waitFor({ state: 'hidden' });
     assert.deepEqual(await page.evaluate(() => window.trashArgs), { id: 'Beta', expectedRevision: 'r1' });
     assert.equal(await body.innerText(), 'original Alpha');
+    await input.press('Escape');
+
+    // Reopening and closing the switcher must leave the Undo action usable.
+    await button('Undo').click();
+    await menu('switch');
+    await beta.waitFor();
     await input.press('Escape');
 
     // A changed file must survive. Refresh its revision and keep the search open.
@@ -431,6 +468,126 @@ const path = require('node:path');
     assert.equal(await body.inputValue(), 'plain *draft*');
     await close();
     assert(await page.evaluate(() => window.calls.includes('plugin:window|destroy')));
+    const chooseItem = text => page.evaluate(text => window.popup.find(item => item.text === text).handler.onmessage(), text);
+    const alpha = page.locator('.switcher-row:not(.create)', { hasText: 'Alpha' });
+    const collection = page.getByLabel('Collection', { exact: true });
+    const tabMenu = async (tab, name) => {
+      await page.evaluate(() => { window.popup = null; });
+      await page.getByRole('tab', { name: tab, exact: true }).click({ button: 'right' });
+      await page.waitForFunction(name => window.popup?.some(item => item.text === name), name);
+      await chooseItem(name);
+    };
+    await page.setViewportSize({ width: 620, height: 680 });
+    await page.goto('http://txt.test/index.html?note=Alpha');
+    await body.waitFor();
+    await button('Note statistics').click();
+    await page.getByText('Reading time').waitFor();
+    await page.getByText('Characters').waitFor();
+    await page.keyboard.press('Escape');
+    await menu('switch');
+    await collection.selectOption('Pinned');
+    await page.getByText('No notes in this collection.').waitFor();
+    await collection.selectOption('Today');
+    await alpha.waitFor();
+    await input.press('Space');
+    await page.locator('.peek', { hasText: 'original Alpha' }).waitFor();
+    await input.press('ArrowDown');
+    await page.locator('.peek', { hasText: 'original Beta' }).waitFor();
+    await input.press('Escape');
+    assert.equal(await input.inputValue(), '');
+    await input.fill('Beta');
+    await beta.waitFor();
+    await input.press('Space');
+    assert.equal(await input.inputValue(), 'Beta ');
+    await input.fill('');
+    await alpha.click({ modifiers: ['Meta'] });
+    await beta.click({ modifiers: ['Shift'] });
+    await page.getByText('2 selected').waitFor();
+    await button('Pin').click();
+    await button('Unpin').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.pins.sort()), ['Alpha', 'Beta']);
+    await button('Export').click();
+    await page.waitForFunction(() => window.exported?.length === 2);
+    await menu('trash');
+    await button('Cancel').click();
+    assert.equal(await page.evaluate(() => window.trashArgs), undefined);
+    await button('Trash').click();
+    await button('Move to Trash').click();
+    await page.getByText('No notes in this collection.').waitFor();
+    await button('Undo').click();
+    await alpha.waitFor();
+    await beta.waitFor();
+    await collection.selectOption('Pinned');
+    assert.equal(await page.locator('.switcher-row').count(), 2);
+    await rightClickBeta();
+    await chooseItem('Rename…');
+    await page.getByLabel('New title').fill('Beta two');
+    await button('Rename').click();
+    await page.locator('.switcher-row', { hasText: 'Beta two' }).waitFor();
+    await input.press('Escape');
+
+    // File menu shortcuts with the switcher open target the highlighted result.
+    await page.goto('http://txt.test/index.html?note=Alpha');
+    await body.waitFor();
+    await menu('switch');
+    await input.fill('Beta');
+    await beta.waitFor();
+    await menu('duplicate');
+    await page.getByRole('tab', { name: 'Beta copy', exact: true }).waitFor();
+    assert.equal(await body.inputValue(), 'original Beta');
+    await tabMenu('Alpha', 'Close Tabs to the Right');
+    await page.getByRole('tab', { name: 'Beta copy' }).waitFor({ state: 'hidden' });
+    await menu('switch');
+    await beta.first().click({ modifiers: ['Alt'] });
+    await page.waitForFunction(() => window.moved === 'Beta');
+    await menu('switch');
+    await input.fill('Beta');
+    await input.press('Meta+Enter');
+    await page.getByRole('tab', { name: 'Beta', exact: true }).waitFor();
+    await tabMenu('Alpha', 'Move to New Window');
+    await page.waitForFunction(() => window.moved === 'Alpha');
+    await page.getByRole('tab', { name: 'Alpha' }).waitFor({ state: 'hidden' });
+    assert.equal(await body.inputValue(), 'original Beta');
+
+    // Deleting at the end of a search moves to another note, never the create row.
+    await page.goto('http://txt.test/index.html?note=Alpha');
+    await body.waitFor();
+    await menu('switch');
+    await input.fill('a');
+    await beta.waitFor();
+    await input.press('ArrowDown');
+    await menu('trash');
+    await beta.waitFor({ state: 'hidden' });
+    assert.equal(await alpha.getAttribute('data-focus'), 'true');
+    await menu('trash');
+    await alpha.waitFor({ state: 'hidden' });
+    assert.equal(await input.inputValue(), 'a');
+    await button('Undo').click();
+    await alpha.waitFor();
+    await beta.waitFor();
+
+    // On quit only the backend accepts the optional resume payload.
+    await page.goto('http://txt.test/index.html?note=Alpha&resume');
+    await body.waitFor();
+    await menu('switch');
+    await input.fill('Beta');
+    await input.press('Meta+Enter');
+    await page.locator('textarea').waitFor();
+    await page.waitForFunction(() => document.activeElement.matches('textarea'));
+    await body.evaluate(el => {
+      el.setSelectionRange(4, 4);
+      document.querySelector('.note-scroll').scrollTop = 210;
+    });
+    await close();
+    await page.waitForFunction(() => sessionStorage.getItem('resume'));
+    assert(!await page.evaluate(() => sessionStorage.getItem('resume').includes('original Beta')));
+    assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('resume')).tabs[1].position.scroll), 210);
+    await page.reload();
+    await page.waitForFunction(() => document.activeElement.matches('textarea') && document.activeElement.selectionStart === 4);
+    assert.equal(await page.getByRole('tab').count(), 2);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('.note-scroll').evaluate(el => el.scrollTop), 210);
+    assert.equal(await page.getByText('Restored tabs after an unexpected exit').count(), 0);
     assert.deepEqual(errors, []);
     console.log('WebKit editor, recovery, search, context menu and save checks passed');
   } finally {

@@ -18,6 +18,7 @@ pub struct Editor {
     width: u16,
     delay: u16,
     shortcut: String,
+    reopen: bool,
 }
 impl Default for Editor {
     fn default() -> Self {
@@ -27,6 +28,7 @@ impl Default for Editor {
             width: 720,
             delay: 600,
             shortcut: "N".into(),
+            reopen: false,
         }
     }
 }
@@ -234,6 +236,8 @@ mod tests {
         )
         .unwrap();
         let mut p = read(dir).unwrap();
+        assert!(!p.editor.reopen);
+        p.editor.reopen = true;
         p.editor.size = 21;
         p.meaning = false;
         p.titles = false;
@@ -242,6 +246,7 @@ mod tests {
         assert_eq!(cfg.idle_secs, 17);
         assert!(!cfg.enabled && !cfg.titles.enabled);
         assert_eq!(cfg.titles.url, "http://localhost:9999");
+        assert!(read(dir).unwrap().editor.reopen);
         assert_eq!(read(dir).unwrap().editor.size, 21);
         assert_eq!(document(dir).unwrap()["editor"]["other"], 7);
         std::fs::write(&file, "{").unwrap();

@@ -8,6 +8,8 @@ Tauri 2 (Rust) + React + Tiptap. The editor is lifted from [Margin Notes](https:
 
 | Path | What |
 |---|---|
+| `src-tauri/src/notes/management.rs` | Revision-checked rename and duplicate, native Trash and token-based undo, and export. The opt-in native round trip uses only a fresh fixture. |
+| `src/NoteActions.jsx` + `src/collections.mjs` | Shared native context menus, rename, stats, calendar filters and multi-selection |
 | `src-tauri/src/notes.rs` | The file store: ids, titles, front matter, atomic writes, conflict check. Has the tests. |
 | `src-tauri/src/lib.rs` | Commands, windows, menu, `txt://` links, app lifecycle |
 | `src/App.jsx` | One window: tabs, close guards, menu commands |
@@ -31,6 +33,9 @@ Tauri 2 (Rust) + React + Tiptap. The editor is lifted from [Margin Notes](https:
 - Keep the library separate from the rebuildable embedding cache. Capture a snapshot before overwriting a note, while holding the store lock. Never acquire the store lock while holding the SQLite connection. History includes up to 50 distinct consecutive revisions per ID and survives Trash. The watcher compares latest revisions outside the store lock and rechecks changed files in batches of 32. Report history failures without blocking file saves or live reload.
 - Window labels identify checkpoints. Restore only UUID note windows or the single `w-capture` window. Keep the original base revision and title across unresolved recovery conflicts. On a failed session read, the first checkpoint preserves the unread row for another launch. Damaged rows stay under a non-window label for repair. Settings uses `w-settings` and has no note session. The global shortcut dispatches outside the plugin callback before creating a window.
 - For isolated tests set both `TXT_NOTES_DIR` and `TXT_SUPPORT_DIR` to scratch folders and `TXT_NO_UPDATE=1`. Disable model features in the scratch config for offline tests.
+
+- The optional editor.reopen setting sends a separate resume snapshot on close. Only a real quit or updater restart accepts it. A regular close clears the checkpoint and Quick Capture never opts in. Keep dirty recovery independent of this setting.
+- The store records original file birth times in index.json before atomic replacement. Undo uses short-lived opaque tokens and validates the file in Trash before restoring. It must never replace a different note or create a duplicate ID.
 
 ## Notes on disk
 

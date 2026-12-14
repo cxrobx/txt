@@ -56,7 +56,7 @@ export function createSaver({ api, get, update, delay = 600 }) {
         const patch = { status: next ? 'dirty' : 'saved', error: null, conflictRevision: null };
         if (meta) {
           Object.assign(patch, { id: meta.id, kind: meta.kind, name: null, revision: meta.revision,
-            modified: meta.modified, savedBody: work.body, savedTitle: meta.title, savedTitleSource: meta.title_source });
+            created: meta.created ?? tab.created, modified: meta.modified, savedBody: work.body, savedTitle: meta.title, savedTitleSource: meta.title_source });
           if (next?.title == null) Object.assign(patch, { title: meta.title, titleSource: meta.title_source });
         }
         update(key, patch);

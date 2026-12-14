@@ -1,14 +1,14 @@
 // Clean tabs need only an id. Keep the unsaved text of dirty tabs independent
 // of the autosave timer, even if a file is moved or changes during a crash.
-export function snapshotWindow(tabs, active) {
+export function snapshotWindow(tabs, active, positions) {
   const entries = tabs.map(t => {
-    if (t.id && t.status === 'saved') return { id: t.id };
+    if (t.id && t.status === 'saved') return { id: t.id, position: positions?.[t.key] };
     if (!t.id && !t.body && !t.title) return {};
     return { id: t.id, kind: t.kind, revision: t.revision, body: t.body, title: t.title,
       titleSource: t.titleSource, savedTitle: t.savedTitle, savedTitleSource: t.savedTitleSource, name: t.name, status: t.status };
   });
   if (!entries.some(t => t.id || t.body || t.title)) return null;
-  return JSON.stringify({ active: tabs.findIndex(t => t.key === active), tabs: entries });
+  return JSON.stringify({ resume: positions ? true : undefined, active: tabs.findIndex(t => t.key === active), tabs: entries });
 }
 
 export async function restoreWindow(payload, read, fromDoc, draft) {
@@ -45,10 +45,13 @@ export async function restoreWindow(payload, read, fromDoc, draft) {
           work: { body: saved.body, ...(titleChange ? { title: typed } : {}) } };
       }
     }
+    const position = saved.position;
+    if (session.resume && disk && Number.isSafeInteger(position?.cursor) && position.cursor >= 0 &&
+        Number.isFinite(position.scroll) && position.scroll >= 0) tab.position = position;
     tabs.push(tab);
     if (i === session.active) active = tab.key;
   }
-  return { tabs, active: active ?? tabs[0]?.key };
+  return { tabs, resume: session.resume === true, active: active ?? tabs[0]?.key };
 }
 
 // At most one IPC write in flight. Coalesce under disk pressure, and queue

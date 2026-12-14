@@ -134,3 +134,18 @@ test('a missing auto-titled original does not block the remaining recovered tabs
 test('malformed tab values are quarantined before reaching an editor', async () => {
   await assert.rejects(restoreWindow('{"tabs":[{"body":1234}]}', async () => null, fromDoc, draft), /Invalid recovery/);
 });
+
+test('opt-in relaunch restores each tab position and skips missing notes', async () => {
+  const other = { ...clean, id: 'other', key: 3 };
+  const snapshot = snapshotWindow([clean, other], 3, {
+    1: { cursor: 9, scroll: 250 }, 3: { cursor: 4, scroll: 66 },
+  });
+  assert(!snapshot.includes(clean.body));
+  const result = await restoreWindow(snapshot, async id => ({ id }), fromDoc, draft);
+  assert.equal(result.active, 'other');
+  assert.equal(result.resume, true);
+  assert.deepEqual(result.tabs.map(t => t.position), [{ cursor: 9, scroll: 250 }, { cursor: 4, scroll: 66 }]);
+  const only = await restoreWindow(snapshot, async id => id === 'one' ? { id } : null, fromDoc, draft);
+  assert.equal(only.active, 'one');
+  assert.equal(only.tabs.length, 1);
+});

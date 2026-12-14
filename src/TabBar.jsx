@@ -18,7 +18,7 @@ const TAB_MIN = 88, TAB_MAX = 360;
 const GROW = [200, 'cubic-bezier(.2,.8,.2,1)'], FALL = [320, 'cubic-bezier(.4,0,.2,1)'];
 const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export default function TabBar({ tabs, activeKey, label, onActivate, onClose, onNew, onMove, onCloseOthers, children }) {
+export default function TabBar({ tabs, activeKey, label, onActivate, onClose, onNew, onMove, onCloseOthers, onMenu, children }) {
   const strip = useRef(null);
   const listButton = useRef(null);
   const [menu, setMenu] = useState(false);
@@ -200,7 +200,7 @@ export default function TabBar({ tabs, activeKey, label, onActivate, onClose, on
         onMouseDown={e => { if (e.button === 1) e.preventDefault(); }}>
         {tabs.map(tab => {
           const on = tab.key === activeKey, l = label(tab);
-          return <div key={tab.key} data-key={tab.key} role="tab" aria-selected={on} aria-label={l} title={l} className="tab"
+          return <div key={tab.key} data-key={tab.key} role="tab" aria-haspopup="menu" onContextMenu={e => onMenu(e, tab)} aria-selected={on} aria-label={l} title={l} className="tab"
             onClick={e => { if (s.dropped) return; if (!e.target.closest('.tab-x')) onActivate(tab.key); }}
             onAuxClick={e => { if (e.button === 1) { e.preventDefault(); onClose(tab.key); } }}>
             <span className="tab-title"><span className="tab-text">{l}</span></span>
@@ -216,7 +216,7 @@ export default function TabBar({ tabs, activeKey, label, onActivate, onClose, on
     </div>
     {children}
     {menu && <ul className="tab-menu" role="menu" style={{ left: Math.min(listButton.current.getBoundingClientRect().left, innerWidth - 268) }}>
-      {tabs.map(tab => <li key={tab.key} role="menuitemradio" aria-checked={tab.key === activeKey} onClick={() => { setMenu(false); onActivate(tab.key); }}>
+      {tabs.map(tab => <li key={tab.key} role="menuitemradio" onContextMenu={e => { setMenu(false); onMenu(e, tab); }} aria-checked={tab.key === activeKey} onClick={() => { setMenu(false); onActivate(tab.key); }}>
         <span className="tab-menu-check">{tab.key === activeKey && <Check />}</span><span className="tab-menu-label">{label(tab)}</span>
       </li>)}
       <li className="tab-menu-sep" role="separator" />

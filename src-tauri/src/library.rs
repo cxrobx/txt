@@ -214,6 +214,18 @@ impl Library {
         rows.collect::<Result<_, _>>().map_err(error)
     }
 
+    // Check the last recovery snapshot before removing another window’s file.
+    // A library outage still leaves the on-disk revision and UI guards in force.
+    pub fn pending_elsewhere(&self, id: &str, current: &str) -> bool {
+        self.windows().unwrap_or_default().iter().filter(|w| w.as_str() != current).any(|w| {
+            self.session(w).ok().flatten()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|session| session["tabs"].as_array().is_some_and(|tabs| {
+                    tabs.iter().any(|tab| tab["id"] == id && tab["body"].is_string())
+                }))
+        })
+    }
+
     pub fn windows(&self) -> Result<Vec<String>, String> {
         self.strings("SELECT label FROM sessions WHERE label LIKE 'w-%' ORDER BY rowid")
     }
