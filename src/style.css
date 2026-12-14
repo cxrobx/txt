@@ -86,7 +86,7 @@ kbd { font-family: inherit; font-size: 10px; color: var(--muted); }
 .banner { position: sticky; top: 6px; z-index: 5; overflow-wrap: anywhere; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 14px; padding: 8px 12px; border-radius: 8px; background: color-mix(in srgb, #c2603f 12%, var(--surface)); font-size: 12px; }
 .banner span { width: 100%; }
 .banner button { padding: 3px 9px; border-radius: 6px; background: var(--surface); box-shadow: 0 0 0 1px var(--line); font-size: 12px; }
-.toast { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 7px 13px; border-radius: 9px; background: var(--text); color: var(--paper); font-size: 12px; box-shadow: 0 4px 16px #0003; }
+.toast { position: absolute; z-index: 60; pointer-events: none; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 7px 13px; border-radius: 9px; background: var(--text); color: var(--paper); font-size: 12px; box-shadow: 0 4px 16px #0003; }
 
 /* Switcher (⌘P) */
 .switcher-scrim { position: absolute; inset: 0; z-index: 50; background: #0000000f; display: flex; justify-content: center; align-items: flex-start; padding: 54px 16px 16px; }

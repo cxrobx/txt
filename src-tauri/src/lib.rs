@@ -27,10 +27,11 @@ static LAST_FOCUSED: std::sync::Mutex<String> = std::sync::Mutex::new(String::ne
 struct Changed {
     id: String,
     by: String,
+    trashed_revision: Option<String>,
 }
 
 fn changed(app: &AppHandle, id: &str, by: &str) {
-    let _ = app.emit("notes-changed", Changed { id: id.into(), by: by.into() });
+    let _ = app.emit("notes-changed", Changed { id: id.into(), by: by.into(), trashed_revision: None });
 }
 
 /// Poll metadata only. A title change for a plain note touches index.json
@@ -107,7 +108,16 @@ async fn save_note(
 #[tauri::command]
 async fn trash_note(app: AppHandle, window: WebviewWindow, store: tauri::State<'_, Store>, id: String, expected_revision: String) -> Result<(), String> {
     store.trash(&id, &expected_revision)?;
-    changed(&app, &id, window.label());
+    // The file has moved. A sidecar error must not turn that into a failed move.
+    if app.state::<closed::ClosedList>().forget(&id) {
+        let _ = app.emit("closed-changed", ());
+    }
+    if store.library.pin(&id, false).is_ok() {
+        let _ = app.emit("pins-changed", ());
+    }
+    let _ = app.emit("notes-changed", Changed {
+        id, by: window.label().into(), trashed_revision: Some(expected_revision),
+    });
     Ok(())
 }
 

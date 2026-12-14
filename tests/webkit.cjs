@@ -38,6 +38,23 @@ const path = require('node:path');
             return 1;
           }
           if (cmd === 'plugin:window|close') return window.fire('tauri://close-requested');
+          if (cmd === 'plugin:menu|new') {
+            window.menuItems = a.options.items;
+            return [1, 'context'];
+          }
+          if (cmd === 'plugin:menu|popup') {
+            window.popup = window.menuItems;
+            return;
+          }
+          if (cmd === 'trash_note') {
+            window.trashArgs = a;
+            const i = notes.findIndex(note => note.id === a.id);
+            if (window.externalChange && i >= 0) Object.assign(notes[i], { title: 'Beta edited', revision: 'r2' });
+            if (i < 0 || notes[i].revision !== a.expectedRevision) throw 'conflict: file changed';
+            notes.splice(i, 1);
+            await window.fire('notes-changed', { by: 'w-0', id: a.id, trashed_revision: a.expectedRevision });
+            return;
+          }
           if (cmd === 'pins') return window.pins ?? [];
           if (cmd === 'set_pin') {
             window.pins = a.pinned ? [a.id] : [];
@@ -84,14 +101,15 @@ const path = require('node:path');
               active: 0,
               tabs: [{ id: null, body: 'lost work', title: 'New', titleSource: 'manual', kind: 'md', status: 'dirty' }],
             });
-          if (cmd === 'list_notes') return notes;
-          if (cmd === 'closed_notes') return [];
+          if (cmd === 'list_notes') return structuredClone(notes);
+          if (cmd === 'closed_notes') return location.search.includes('closed')
+            ? [{ id: 'Beta', closed_at: Date.now() / 1000 }] : [];
           if (cmd === 'embed_status') return { available: false, error: 'offline' };
           if (cmd === 'search_semantic') return [];
           if (cmd === 'search_keyword') {
             window.keyword = a.query;
             await new Promise((r) => setTimeout(r, a.query === 'Alpha' ? 220 : 60));
-            return notes.filter((n) => n.title === a.query);
+            return structuredClone(notes.filter((n) => n.title.includes(a.query)));
           }
           if (cmd === 'read_note') return { ...notes.find((n) => n.id === a.id) };
           if (cmd === 'create_note') {
@@ -278,10 +296,82 @@ const path = require('node:path');
     assert(await page.evaluate(() => window.draft?.includes('edited during close')));
     assert(!(await page.evaluate(() => window.calls.includes('plugin:window|destroy'))));
 
+    // The native menu must act on the clicked row even if the highlight moves.
+    const beta = page.locator('.switcher-row:not(.create)', { hasText: 'Beta' });
+    const rightClickBeta = async () => {
+      await page.evaluate(() => { window.popup = null; });
+      await beta.click({ button: 'right' });
+      await page.waitForFunction(() => window.popup?.some(item => item.text === 'Move to Trash'));
+    };
+    const trash = () => page.evaluate(() => window.popup.find(item => item.text === 'Move to Trash').handler.onmessage());
+    await page.goto('http://txt.test/index.html?note=Alpha&closed');
+    await body.waitFor();
+    await menu('switch');
+    await page.getByText('Recently closed', { exact: true }).waitFor();
+    await rightClickBeta();
+    assert(!(await page.evaluate(() => window.trashArgs)));
+    await page.locator('.switcher-row', { hasText: 'Alpha' }).hover();
+    await trash();
+    await beta.waitFor({ state: 'hidden' });
+    assert.deepEqual(await page.evaluate(() => window.trashArgs), { id: 'Beta', expectedRevision: 'r1' });
+    assert.equal(await body.innerText(), 'original Alpha');
+    await input.press('Escape');
+
+    // A changed file must survive. Refresh its revision and keep the search open.
+    await page.goto('http://txt.test/index.html?note=Alpha');
+    await body.waitFor();
+    await menu('switch');
+    await input.fill('Beta');
+    await rightClickBeta();
+    await page.evaluate(() => { window.externalChange = true; });
+    await trash();
+    await page.locator('.switcher [role=alert]', { hasText: 'changed' }).waitFor();
+    await beta.filter({ hasText: 'Beta edited' }).waitFor();
+    await rightClickBeta();
+    await trash();
+    await beta.waitFor({ state: 'hidden' });
+    assert.equal(await input.inputValue(), 'Beta');
+    assert.equal(await page.evaluate(() => window.trashArgs.expectedRevision), 'r2');
+    await input.press('Escape');
+
+    // Trashing the only saved tab leaves the switcher and a blank draft.
+    await page.goto('http://txt.test/index.html?note=Beta');
+    await body.waitFor();
+    await menu('switch');
+    await rightClickBeta();
+    await trash();
+    await beta.waitFor({ state: 'hidden' });
+    await input.press('Escape');
+    await page.locator('.rich-body').waitFor();
+    assert.equal(await body.innerText().then(s => s.trim()), '');
+    assert(!(await page.evaluate(() => window.calls.includes('record_closed'))));
+
+    // Another window can only dismiss the exact, clean revision it trashed.
+    const trashedElsewhere = revision => page.evaluate(trashed_revision =>
+      window.fire('notes-changed', { by: 'w-other', id: 'Beta', trashed_revision }), revision);
+    await page.goto('http://txt.test/index.html?note=Beta');
+    await body.waitFor();
+    await trashedElsewhere('r0');
+    assert.equal(await body.inputValue(), 'original Beta');
+    await trashedElsewhere('r1');
+    await page.locator('.rich-body').waitFor();
+    await page.goto('http://txt.test/index.html?note=Beta');
+    await body.waitFor();
+    await page.evaluate(() => { window.fail = true; });
+    await body.fill('draft in a second window');
+    await trashedElsewhere('r1');
+    assert.equal(await body.inputValue(), 'draft in a second window');
+
     // Replay the actual checkpoint produced on first launch, with a newer
     // file on disk. A normal Save must never mean Keep mine.
     await page.goto('http://txt.test/index.html?twice');
     await button('Keep mine').waitFor();
+    await menu('switch');
+    await rightClickBeta();
+    await trash();
+    await page.locator('.switcher [role=alert]', { hasText: 'resolve' }).waitFor();
+    assert(!(await page.evaluate(() => window.trashArgs)));
+    await input.press('Escape');
     await page.waitForFunction(() => window.draft?.includes('conflict'));
     await page.evaluate(() => sessionStorage.setItem('conflict', window.draft));
     await page.reload();
@@ -342,7 +432,7 @@ const path = require('node:path');
     await close();
     assert(await page.evaluate(() => window.calls.includes('plugin:window|destroy')));
     assert.deepEqual(errors, []);
-    console.log('WebKit editor, recovery, search and save checks passed');
+    console.log('WebKit editor, recovery, search, context menu and save checks passed');
   } finally {
     await browser.close();
   }

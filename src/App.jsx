@@ -184,6 +184,33 @@ export default function App() {
     setTabs(rest);
     if (activeRef.current === key) activate(rest[Math.min(index, rest.length - 1)].key);
   }, [flush]);
+  // A trashed note can be open in this window or another one. Only drop
+  // the saved revision that was actually moved. Keep newer edits recoverable.
+  const removeTrashed = useCallback((id, revision) => {
+    setNotes(all => all.filter(note => note.id !== id));
+    const tab = tabsRef.current.find(t => t.id === id);
+    if (!tab || tab.revision !== revision || !saver.clean(tab.key)) return;
+    if (tabsRef.current.length === 1) {
+      setTabs([]);
+      newTab();
+    } else closeTab(tab.key, { record: false });
+  }, [saver, closeTab, newTab]);
+
+  const trashFromSwitcher = async ({ id, revision }) => {
+    const tab = tabsRef.current.find(t => t.id === id);
+    if (tab && !saver.clean(tab.key)) throw new Error('Save or resolve this note’s edits before moving it to Trash.');
+    try {
+      if (tab && tab.revision !== revision) throw new Error('This note changed. Review it before moving it to Trash.');
+      await api.trash(id, revision);
+    } catch (error) {
+      refreshNotes();
+      if (String(error).startsWith('conflict')) throw new Error('This note changed. Review it before moving it to Trash.');
+      throw error;
+    }
+    removeTrashed(id, revision);
+    say('Moved to Trash');
+  };
+
   const closeOthers = async () => {
     const keep = activeRef.current, others = tabsRef.current.filter(t => t.key !== keep);
     await Promise.all(others.map(t => flush(t.key)));
@@ -346,6 +373,7 @@ export default function App() {
     const offChanged = listen('notes-changed', async ({ payload }) => {
       if (switcherOpen.current) refreshNotes();
       if (payload.by === appWindow.label) return;
+      if (payload.trashed_revision) return removeTrashed(payload.id, payload.trashed_revision);
       // Only tabs with nothing unsaved: one you're typing in keeps your text,
       // and its next save gets the conflict banner instead.
       const clean = t => t && saver.clean(t.key);
@@ -420,7 +448,7 @@ export default function App() {
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('focus', onFocus);
     };
-  }, [flushAll, refreshNotes, refreshClosed]);
+  }, [flushAll, refreshNotes, refreshClosed, removeTrashed]);
 
   const openIds = useMemo(() => new Set(tabs.map(t => t.id).filter(Boolean)), [tabs]);
   const active = tabs.find(t => t.key === activeKey);
@@ -516,7 +544,7 @@ export default function App() {
         setDialog(null);
         say('Version restored');
       }}/>}
-    {switcher && <Switcher pins={pins} meaningEnabled={prefs?.meaning === true} notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.(null)); }}
+    {switcher && <Switcher onTrash={trashFromSwitcher} pins={pins} meaningEnabled={prefs?.meaning === true} notes={notes} closed={closed} openIds={openIds} api={api} onClose={() => { setSwitcher(false); requestAnimationFrame(() => editors.current[activeRef.current]?.focus?.(null)); }}
       onPick={(id, mode) => { setSwitcher(false); openNote(id, mode); }}
       onCreate={name => { setSwitcher(false); newTab(name); }} />}
     {toast && <div className="toast" role="status">{toast}</div>}

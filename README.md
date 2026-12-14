@@ -7,7 +7,7 @@ Source available under the [Business Source License 1.1](LICENSE): free for pers
 ## What it does
 
 - **New window, instantly.** `txt` opens a new note; `txt groceries` opens one titled "groceries". The app stays running with no windows open, so the next one appears at once. A window you close without typing leaves no file behind.
-- **Tabs and a switcher.** ⌘T opens a new tab, ⌘P finds a note by title or text. In the switcher, ↩ opens a note in this tab, ⌘↩ in a new tab, ⌥↩ in a new window. ⌘1–9 jump between tabs, and ⌘W closes one. Tabs shrink to fit; hovering a cut-off title widens it, drag a tab to reorder, and the ⌄ button lists them all.
+- **Tabs and a switcher.** ⌘T opens a new tab, ⌘P finds a note by title or text. Right-click a note in the switcher and choose **Move to Trash** to delete it without opening it. In the switcher, ↩ opens a note in this tab, ⌘↩ in a new tab, ⌥↩ in a new window. ⌘1–9 jump between tabs, and ⌘W closes one. Tabs shrink to fit; hovering a cut-off title widens it, drag a tab to reorder, and the ⌄ button lists them all.
 - **Safer saves.** ⌘S saves immediately. If a write fails, the tab stays open so you can retry or save a copy. When another editor changes the note, choose **Save a copy** to keep both versions, **Keep mine** to overwrite that revision, or **Load theirs** to discard your local edits. A copy keeps the original file type.
 - **Faster lookup.** ⌘P ranks exact titles first, highlights matching words and waits for the current keyword search when you hit Return quickly. The footer shows a word count for the active note.
 - **Light or dark.** View → Appearance: follow macOS (the default), or always Light or always Dark.

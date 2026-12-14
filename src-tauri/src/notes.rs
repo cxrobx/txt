@@ -860,6 +860,28 @@ mod tests {
     }
 
     #[test]
+    fn trash_checks_the_selected_revision_and_preserves_a_same_named_file() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Store::new(root.path().join("notes"), root.path().join("support"));
+        let path = s.dir.join("Note.txt");
+        fs::write(&path, "first").unwrap();
+        let selected = s.keyword_search("first", 1).unwrap().remove(0).note;
+        fs::write(&path, "newer").unwrap();
+        let trash = root.path().join("trash");
+        fs::create_dir(&trash).unwrap();
+        fs::write(trash.join("Note.txt"), "earlier trash").unwrap();
+        let id = &selected.id;
+        assert!(s.trash_into(id, &selected.revision, &trash).unwrap_err().starts_with("conflict"));
+        let current = s.read(id).unwrap();
+        assert_eq!(current.body, "newer");
+        s.trash_into(id, &current.meta.revision, &trash).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(trash.join("Note.txt")).unwrap(), "earlier trash");
+        assert_eq!(fs::read_to_string(trash.join("2 Note.txt")).unwrap(), "newer");
+        assert_eq!(s.library.versions(id).unwrap()[0].preview, "newer");
+    }
+
+    #[test]
     fn history_failure_does_not_break_reload_save_or_trash() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
