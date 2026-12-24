@@ -6,7 +6,7 @@ use crate::embed::{Config, Index};
 use crate::notes::{NoteMeta, Store};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo};
 use rmcp::ErrorData as McpError;
 use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler};
 use std::path::PathBuf;
@@ -65,7 +65,7 @@ pub struct AppendParams {
 }
 
 fn ok(body: String) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::success(vec![Content::text(body)]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(body)]))
 }
 
 fn fail(e: String) -> McpError {
